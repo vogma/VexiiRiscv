@@ -80,7 +80,7 @@ class LsuPlugin(var layer : LaneLayer,
                 var withLlcFlush : Boolean = false,
                 var storeRs2At : Int = 0, //Note that currently, it only apply for integer store (not float store)
                 var storeBufferSlots : Int = 0,
-                var storeBufferOps : Int = 0, val withVector : Boolean = false, val vectorElen : Int = 32, val vectorBeat : Boolean = false, val vectorProbe : Boolean = false) extends FiberPlugin with DBusAccessService with LsuCachelessBusProvider with LsuService with CmoService with VectorLsuService{
+                var storeBufferOps : Int = 0, val withVector : Boolean = false, val vectorElen : Int = 32, val vectorBeat : Boolean = false, val vectorProbe : Boolean = false, override val vectorCheck : Boolean = false) extends FiberPlugin with DBusAccessService with LsuCachelessBusProvider with LsuService with CmoService with VectorLsuService{
   import timingParameter._
 
   if(withLlcFlush) assert(withCbm)
@@ -460,7 +460,7 @@ class LsuPlugin(var layer : LaneLayer,
         usage = AddressTranslationPortUsage.LOAD_STORE,
         portSpec = translationPortParameter,
         storageSpec = translationStorage
-      )
+      ); val range = vectorCheck generate new VectorRangeLsu(LsuPlugin.this, vector, ats, translationStorage, request)
 
       when(GUEST) {
         bypass(SIZE) := Decode.UOP(27 downto 26).asUInt.resized
@@ -574,7 +574,7 @@ class LsuPlugin(var layer : LaneLayer,
       // Let's arbitrate all those request and connect the arbitered output to the pipeline / L1
       val arbiter = StreamArbiterFactory().noLock.lowerFirst.buildOn(ports)
       arbiter.io.output.ready := !elp.isFreezed()
-      l1.SEL := arbiter.io.output.valid
+      l1.SEL := arbiter.io.output.valid; if (vectorCheck) when(FROM_LSU && VECTOR && apply(vector.ELEMENT).check.enable) { l1.SEL := False }
       if(withLlcFlush) l1.SEL clearWhen(arbiter.io.output.clean || arbiter.io.output.invalidate) //Avoid enabling the L1 cache on flush
       l1.MIXED_ADDRESS := arbiter.io.output.address
       l1.MASK := (if (vectorBeat) vector.l1Mask(this, arbiter.io.output, if (withStoreBuffer) storeBuffer.pop.op.mask else null) else AddressToMask(arbiter.io.output.address, arbiter.io.output.size, cachedBits / 8))
@@ -670,7 +670,7 @@ class LsuPlugin(var layer : LaneLayer,
       val CACHED_RSP = insert(cached.rsp)
       val IO_RSP = insert(io.rsp)
       IO_RSP.fault.setWhen(l1.ATOMIC || FROM_ACCESS); if (vectorSplit) vector.ioFault(this, IO_RSP.fault); if (wideAccess) IO_RSP.fault.setWhen(l1.SIZE > log2Up(LSLEN.get / 8)) // IO stays LSLEN wide
-      val IO = insert(CACHED_RSP.fault && !IO_RSP.fault && !FENCE && !FROM_PREFETCH)
+      val IO = insert(if (vectorCheck) CACHED_RSP.fault && !IO_RSP.fault && !FENCE && !FROM_PREFETCH && !(VECTOR && apply(vector.ELEMENT).check.enable) else CACHED_RSP.fault && !IO_RSP.fault && !FENCE && !FROM_PREFETCH)
       val FROM_LSU_MSB_FAILED = insert(FROM_LSU && (if (withVector) vector.msbFailed(this, srcp.ADD_SUB.asUInt, tpk.ADDRESS_EXTENSION) else srcp.ADD_SUB.dropLow(Global.MIXED_WIDTH).asBools.map(_ =/= tpk.ADDRESS_EXTENSION).orR))
       MMU_PAGE_FAULT := tpk.PAGE_FAULT
       MMU_FAILURE := MMU_PAGE_FAULT || tpk.ACCESS_FAULT || tpk.REFILL || tpk.HAZARD || FROM_LSU_MSB_FAILED
@@ -829,7 +829,7 @@ class LsuPlugin(var layer : LaneLayer,
         val tag = p2t(LsuL1.PHYSICAL_ADDRESS)
         val hits = B(storeBuffer.slots.map(s => s.valid && s.tag === tag)) // Check if the current instruction collide with the store queue slots.
         val hit = hits.orR
-        val compatibleOp = FROM_LSU && l1.STORE && !l1.ATOMIC && !onPma.IO // The current instruction may eventually be pushed to the store queue
+        val compatibleOp = if (vectorCheck) FROM_LSU && l1.STORE && !l1.ATOMIC && !onPma.IO && !(VECTOR && apply(vector.ELEMENT).check.enable) else FROM_LSU && l1.STORE && !l1.ATOMIC && !onPma.IO // The current instruction may eventually be pushed to the store queue
         val notFull = !storeBuffer.ops.full && (storeBuffer.slotsFree || hit)
         val allowed = notFull && compatibleOp // The current store can be pushed to the store queue
         val slotOh = hits | storeBuffer.slotsFreeFirst.andMask(!hit) // Find which store buffer slot to assign to the current store instruction
@@ -1035,8 +1035,8 @@ class LsuPlugin(var layer : LaneLayer,
         when(valid) {
           fenceTrap.doIt := True
         }
-      }
-      if (withVector) vector.complete(this, lsuTrap, trapPort, loadData.RESULT, if (withStoreBuffer) storeBuffer.empty else True, l1.READ_DATA, !tpk.REFILL && !tpk.HAZARD && (onPma.CACHED_RSP.fault || l1.FAULT || pmpFault || MMU_PAGE_FAULT || tpk.ACCESS_FAULT || onPma.FROM_LSU_MSB_FAILED || preCtrl.MISS_ALIGNED || onTrigger.HIT))
+      }; val rangeResult = vectorCheck generate onAddress0.range.result(this, onAddress0.translationPort, onPma.CACHED_RSP)
+      if (withVector) vector.complete(this, lsuTrap, trapPort, loadData.RESULT, if (withStoreBuffer) storeBuffer.empty else True, l1.READ_DATA, !tpk.REFILL && !tpk.HAZARD && (onPma.CACHED_RSP.fault || l1.FAULT || pmpFault || MMU_PAGE_FAULT || tpk.ACCESS_FAULT || onPma.FROM_LSU_MSB_FAILED || preCtrl.MISS_ALIGNED || onTrigger.HIT), if (vectorCheck) rangeResult.failure else null, if (vectorCheck) rangeResult.hazard else null)
       when(isValid && SEL) {
         val t = when(lsuTrap) {
           trapPort.valid := True
@@ -1131,7 +1131,7 @@ class LsuPlugin(var layer : LaneLayer,
       // Drive the commitProbe bus
       val commitProbeReq = down.isFiring && SEL && FROM_LSU && (l1.LOAD || l1.EXECUTE || l1.STORE) && !l1.PREFETCH && !l1.ATOMIC  && !l1.FLUSH && !l1.CLEAN && !l1.INVALID
       val commitProbeToken = RegNextWhen(lsuTrap, commitProbeReq) init(False) // Avoid to spam on consecutive failure
-      commitProbe.valid := commitProbeReq && !commitProbeToken
+      commitProbe.valid := (if (vectorCheck) commitProbeReq && !commitProbeToken && !(VECTOR && apply(vector.ELEMENT).check.enable) else commitProbeReq && !commitProbeToken)
       commitProbe.address := l1.MIXED_ADDRESS
       commitProbe.load := l1.LOAD || l1.EXECUTE
       commitProbe.store := l1.STORE
@@ -1166,7 +1166,7 @@ class LsuPlugin(var layer : LaneLayer,
         }
       }
 
-      val storeFire      = down.isFiring && AguPlugin.SEL && l1.STORE && !onPma.IO && !FROM_PREFETCH
+      val storeFire      = if (vectorCheck) down.isFiring && AguPlugin.SEL && l1.STORE && !onPma.IO && !FROM_PREFETCH && !(VECTOR && apply(vector.ELEMENT).check.enable) else down.isFiring && AguPlugin.SEL && l1.STORE && !onPma.IO && !FROM_PREFETCH
       val storeBroadcast = down.isReady && l1.SEL && l1.STORE && !l1.ABORD && !l1.SKIP_WRITE && !l1.MISS && !l1.MISS_UNIQUE && !l1.HAZARD
     }
 
@@ -1233,5 +1233,12 @@ class LsuPlugin(var layer : LaneLayer,
     }
     val l1 = new PmaLogic(logic.onPma.cached, l1Regions)
     val io = new PmaLogic(logic.onPma.io, ioRegions)
+    if (vectorCheck) {
+      for (r <- l1Regions) {
+        require(r.mapping.lowerBound % 4096 == 0 && (r.mapping.highestBound + 1) % 4096 == 0,
+          "vector range checks require page-aligned cacheable regions")
+      }
+      new PmaLogic(logic.onAddress0.range.pma.port, l1Regions)
+    }
   }
 }

@@ -193,7 +193,7 @@ class WhiteboxerPlugin(withOutputs : Boolean) extends FiberPlugin{
           data := p.logic.fpwb.get.payload.asSInt.resize(widthOf(data)).asBits.resized
         }
         if(p.withVector) when(c(AguPlugin.VECTOR)) {
-          fire := c.down.isFiring && c(AguPlugin.SEL) && c(AguPlugin.LOAD) && c(p.logic.vector.ELEMENT).access && !c(TRAP) && !c(p.logic.onPma.IO)
+          fire := c.down.isFiring && c(AguPlugin.SEL) && c(AguPlugin.LOAD) && c(p.logic.vector.ELEMENT).access && !c(TRAP) && !c(p.logic.onPma.IO); if (p.vectorCheck) fire clearWhen(c(p.logic.vector.ELEMENT).check.enable)
           data := c(p.logic.onCtrl.loadData.RESULT).resized; if (lsuWide) { size := c(LsuL1.SIZE); when(c(p.logic.vector.ELEMENT).beats.enable) { data := c(LsuL1.READ_DATA) } }
         }
       })

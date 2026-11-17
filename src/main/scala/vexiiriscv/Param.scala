@@ -200,6 +200,7 @@ class ParamSimple() {
   var vectorChaining = false
   var vectorClassOverlap = false
   var vectorMemoryOverlap = false
+  var vectorMemoryCheck = false
   var vectorPrefetchTrain = false
   var vectorMemoryWidth = 0 // L1 word for vector beats in bits; 0 keeps the scalar LSU width
   var narrowIoWindow = false
@@ -639,6 +640,7 @@ class ParamSimple() {
     if (extension.withZve32x && vectorBeatMul) r += "vbm"
     if (extension.withZve32x && vectorChaining) r += "vch"
     if (extension.withZve32x && vectorClassOverlap) r += "vcx"
+    if (extension.withZve32x && vectorMemoryCheck) r += "vmc"
     if (extension.withZve32x && vectorMemoryOverlap) r += "vmo"
     if (extension.withZve32x && vectorMemoryWidth != 0) r += s"vmw$vectorMemoryWidth"
     if (extension.withZve32x && vectorPrefetchTrain) r += "vpt"
@@ -955,6 +957,7 @@ class ParamSimple() {
     opt[Unit]("vector-chaining").action { (v, c) => vectorChaining = true }
     opt[Unit]("vector-class-overlap").action { (v, c) => vectorClassOverlap = true }
       .text("Let ordinary and multiply beat commands overlap; requires --vector-beat-mul and --vector-overlap.")
+    opt[Unit]("vector-memory-check").action { (v, c) => vectorMemoryCheck = true }
     opt[Unit]("vector-memory-overlap").action { (v, c) => vectorMemoryOverlap = true }
       .text("Start vector loads and stores behind older queued arithmetic; requires the vector queue and --vector-overlap.")
     opt[Unit]("vector-prefetch-train").action { (v, c) => vectorPrefetchTrain = true }
@@ -1029,6 +1032,7 @@ class ParamSimple() {
       assert(vectorQueue >= 0 && vectorQueue <= 4, s"the vector queue depth must be 0 to 4, got $vectorQueue")
       assert(!vectorChaining || vectorQueue > 0 && vectorOverlap, "--vector-chaining needs the vector queue and --vector-overlap")
       assert(!vectorClassOverlap || vectorBeatMul && vectorOverlap, "--vector-class-overlap needs --vector-beat-mul and --vector-overlap")
+      assert(!vectorMemoryCheck || lsuL1Enable, "--vector-memory-check needs the L1 LSU")
       assert(!vectorMemoryOverlap || vectorQueue > 0 && vectorOverlap, "--vector-memory-overlap needs the vector queue and --vector-overlap")
       assert(!(vectorOverlap || vectorNoFence) || vectorQueue > 0, "--vector-overlap and --vector-nofence need the vector queue")
       assert(!vectorScalarUnfenced || vectorQueue > 0 && vectorNoFence, "--vector-scalar-unfenced needs the vector queue and --vector-nofence")
@@ -1045,6 +1049,7 @@ class ParamSimple() {
       assert(vectorMemoryWidth == 0, "--vector-memory-width needs a vector extension")
       assert(!vectorPrefetchTrain, "--vector-prefetch-train needs a vector extension")
       assert(!vectorScalarUnfenced, "--vector-scalar-unfenced needs a vector extension")
+      assert(!vectorMemoryCheck, "--vector-memory-check needs a vector extension")
     }
 
     plugins += new riscv.RiscvPlugin(xlen, hartCount, isa = extension.getIsaNameArray(includeIgnored = true).toSet)
@@ -1298,7 +1303,7 @@ class ParamSimple() {
     if(lsuL1Enable){
       val needLlc = extension.withZicbom && (withRvcbmLlc || lsuL1Coherency)
       plugins += new LsuPlugin(
-        withVector = extension.withZve32x, vectorElen = if (extension.withZve64x) 64 else 32, vectorBeat = extension.withZve32x && vectorBeatMemory, vectorProbe = extension.withZve32x && vectorPrefetchTrain,
+        withVector = extension.withZve32x, vectorCheck = extension.withZve32x && vectorMemoryCheck, vectorElen = if (extension.withZve64x) 64 else 32, vectorBeat = extension.withZve32x && vectorBeatMemory, vectorProbe = extension.withZve32x && vectorPrefetchTrain,
         timingParameter = extension.withRvh match {
           case true => lsuHypervisorTiming
           case false => lsuTiming
@@ -1507,7 +1512,7 @@ class ParamSimple() {
       plugins += new execute.vector.VectorCsrPlugin(vlen = vlen, withAccessHold = vectorQueue > 0)
       plugins += new execute.vector.VectorPlugin(early0, dlen = vectorDlen, elen = if (extension.withZve64x) 64 else 32, queueDepth = vectorQueue,
         beatSlides = vectorBeatSlides, beatCompress = vectorBeatCompress, overlapIssue = vectorOverlap, noFence = vectorNoFence, trapAtE0 = vectorTrapE0, beatMul = vectorBeatMul, chaining = vectorChaining,
-        classOverlap = vectorClassOverlap, memoryOverlap = vectorMemoryOverlap, scalarUnfenced = vectorScalarUnfenced)
+        classOverlap = vectorClassOverlap, memoryOverlap = vectorMemoryOverlap, scalarUnfenced = vectorScalarUnfenced, memoryCheck = vectorMemoryCheck)
     }
 
     plugins += new WhiteboxerPlugin(

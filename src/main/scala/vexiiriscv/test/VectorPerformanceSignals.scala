@@ -2,6 +2,7 @@ package vexiiriscv.test
 
 import spinal.core._
 import spinal.core.sim._
+import spinal.lib._
 import vexiiriscv.Global
 import vexiiriscv.decode.Decode
 import vexiiriscv.execute.vector.VectorPlugin
@@ -44,12 +45,31 @@ class VectorPerformanceSignals(plugin: VectorPlugin) extends Area {
   // Memory behind queued arithmetic: first micro-op with work outstanding, load write and store issue beside it,
   // a load held for a unit write, and the end of a beat command's reads
   private val mo = plugin.memoryOverlap
-  val memoryStart = tap(if (mo) v.memory.seq.fire && v.memory.seq.first && !q.idle else False)
+  val memoryStart = tap(if (mo) v.memory.seq.fire && v.memory.dataFirst && (if (plugin.memoryCheck) !v.memory.check.sending else True) && !q.idle else False)
   val memoryWrite = tap(if (mo) v.loadWrite && !q.idle else False)
-  val memoryStore = tap(if (mo) v.e0.fire && v.e0(plugin.MEM) && v.e0(Decode.UOP)(5) && !q.idle else False)
+  val memoryStore = tap(if (mo) v.e0.fire && v.e0(plugin.MEM) && v.e0(Decode.UOP)(5) && (if (plugin.memoryCheck) !v.e0(v.DESCRIPTOR).check.enable else True) && !q.idle else False)
   val memoryConflict = tap(if (mo) v.memory.complete.conflict else False)
   val drained = tap(if (mo) q.memory.drained.valid else False)
   val drainedTag = tap(if (mo) q.memory.drained.payload else U(0, 3 bits))
+  val checkCandidate = tap(if (plugin.memoryCheck) v.memory.check.sending else False)
+  val checkDispatch = tap(if (plugin.memoryCheck) v.memory.check.sending && v.memory.seq.fire else False)
+  val checkIssue = tap(if (plugin.memoryCheck) v.memory.issue.isValid && v.memory.issue(plugin.MEM) && v.memory.issue(v.DESCRIPTOR).check.enable else False)
+  val checkResponse = tap(if (plugin.memoryCheck) v.memory.port.rsp.valid && v.memory.port.rsp.check.enable else False)
+  val checkSlow = tap(if (plugin.memoryCheck) v.memory.port.rsp.check.slow else False)
+  val checkRedo = tap(if (plugin.memoryCheck) v.memory.port.rsp.trap.valid else False)
+  val checkStateWait = tap(if (plugin.memoryCheck) v.memory.check.statePending else False)
+  val checkWait = tap(if (plugin.memoryCheck) v.memory.check.issued && !v.memory.check.passed else False)
+  val checkFreeze = tap(if (plugin.memoryCheck) v.elp.isFreezed() else False)
+  val checkRsWait = tap(if (plugin.memoryCheck) v.dp.logic.sequencer.onCandidates.zip(v.dp.logic.candidates).map { case (o, c) => o.oldest && c.rsHazards.orR }.orR else False)
+  val checkCycles = plugin.memoryCheck generate new Area {
+    val candidates, dispatches, waiting, freezes, sources = Reg(UInt(32 bits)) init(0)
+    when(checkCandidate) { candidates := candidates + 1 }
+    when(checkDispatch) { dispatches := dispatches + 1 }
+    when(checkWait) { waiting := waiting + 1 }
+    when(checkCandidate && checkFreeze) { freezes := freezes + 1 }
+    when(checkCandidate && checkRsWait) { sources := sources + 1 }
+    Seq(candidates, dispatches, waiting, freezes, sources).foreach(_.simPublic())
+  }
   val state = Bits(9 bits)
   state(0) := q.running
   state(1) := v.e0.sel && v.e0.queue.queued && q.full

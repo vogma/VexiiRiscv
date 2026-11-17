@@ -46,6 +46,7 @@ class VectorSystemSignals(core: VexiiRiscv, plugin: VectorPlugin) extends Area {
   private val p = core.host[PrivilegedPlugin].hart(0)
   def tap[T <: Data](d: T): T = CombInit(d).simPublic()
   val valid = tap(v.e0.isValid && v.e0(plugin.SEL))
+  val dataValid = tap(valid && (if (plugin.memoryCheck) !v.e0(plugin.MEM) || !v.e0(v.DESCRIPTOR).check.enable else True))
   val pc = tap(Global.expendPc(v.e0(Global.PC), 64))
   val mem = tap(v.e0(plugin.MEM))
   val rsp = tap(v.memory.port.rsp)
@@ -661,7 +662,8 @@ class TestOptions {
           else peripheral.cmp(0) = probe.cycle
           scheduled = None
         }
-        if(v.valid.toBoolean) {
+        // Inject during execution, after any speculative range proof.
+        if(v.dataValid.toBoolean) {
           val pc = v.pc.toBigInt.longValue
           sites.get(pc).filter(_ => !seen(pc)).foreach { name =>
             seen += pc
@@ -730,6 +732,11 @@ class TestOptions {
         if(v.memoryStore.toBoolean) event("memory_store")
         if(v.memoryConflict.toBoolean) event("memory_conflict")
         if(v.drained.toBoolean) event("reads_drained", v.drainedTag.toInt)
+        if(v.checkCandidate.toBoolean) event("check_candidate", value = BigInt(v.checkFreeze.toBoolean.toInt | (v.checkRsWait.toBoolean.toInt << 1) | (v.checkStateWait.toBoolean.toInt << 2)))
+        if(v.checkDispatch.toBoolean) event("check_dispatch")
+        if(v.checkIssue.toBoolean) event("check_issue")
+        if(v.checkWait.toBoolean) event("check_wait")
+        if(v.checkResponse.toBoolean) event("check_response", value = BigInt(v.checkRedo.toBoolean.toInt | (v.checkSlow.toBoolean.toInt << 1)))
       }
       onSimEnd { out.close() }
     }

@@ -164,7 +164,7 @@ class MmuTlbStorage(
       val ENTRIES = Payload(Vec.fill(slp.ways)(newEntry()))
       val HITS_PRE_VALID = Payload(Bits(slp.ways bits))
       val HITS = Payload(Bits(slp.ways bits))
-    }
+    }; def freshKeys() = new Area { val ENTRIES = Payload(Vec.fill(slp.ways)(newEntry())); val HITS_PRE_VALID = Payload(Bits(slp.ways bits)); val HITS = Payload(Bits(slp.ways bits)) }
   }
 }
 
@@ -458,7 +458,7 @@ class MmuPlugin(var spec : MmuSpec,
 
       val storage = storages.find(_.self == ps.ss).get
       val read = for (sl <- storage.sl) yield new Area {
-        val readAddress = readStage(ps.req.PRE_ADDRESS)(sl.lineRange)
+        val keys = if (portSpecsSorted.takeWhile(_ != ps).exists(p => p.ss == ps.ss)) sl.freshKeys() else sl.keys; val readAddress = readStage(ps.req.PRE_ADDRESS)(sl.lineRange)
         val forceGuest = hitsStage(ps.req.FORCE_GUEST) || effectiveGuest
         val currentAsid = priv.implementHypervisor.mux(Mux(forceGuest, vsatp.asid, satp.asid), satp.asid)
         for ((way, wayId) <- sl.ways.zipWithIndex) {
@@ -468,10 +468,10 @@ class MmuPlugin(var spec : MmuSpec,
             guest   = priv.implementHypervisor.mux(forceGuest, True)
           )
 
-          readStage(sl.keys.ENTRIES)(wayId) := way.readAsync(readAddress)
-          hitsStage(sl.keys.HITS_PRE_VALID)(wayId) := hitsStage(sl.keys.ENTRIES)(wayId).hit(query)
-          ctrlStage(sl.keys.HITS)(wayId) := ctrlStage(sl.keys.HITS_PRE_VALID)(wayId) &&
-            ctrlStage(sl.keys.ENTRIES)(wayId).valid
+          readStage(keys.ENTRIES)(wayId) := way.readAsync(readAddress)
+          hitsStage(keys.HITS_PRE_VALID)(wayId) := hitsStage(keys.ENTRIES)(wayId).hit(query)
+          ctrlStage(keys.HITS)(wayId) := ctrlStage(keys.HITS_PRE_VALID)(wayId) &&
+            ctrlStage(keys.ENTRIES)(wayId).valid
         }
       }
 
@@ -484,8 +484,8 @@ class MmuPlugin(var spec : MmuSpec,
           case LOAD_STORE => mprv.mux(mpp, priv.getPrivilege(0).asUInt.resize(2))
           case FETCH => priv.getPrivilege(0).asUInt.resize(2)
         }
-        val hits = Cat(storage.sl.map(s => ctrlStage(s.keys.HITS)))
-        val entries = storage.sl.flatMap(s => ctrlStage(s.keys.ENTRIES))
+        val hits = Cat(read.map(s => ctrlStage(s.keys.HITS)))
+        val entries = read.flatMap(s => ctrlStage(s.keys.ENTRIES))
         val hit = hits.orR
         val oh = OHMasking.firstV2(hits)
 

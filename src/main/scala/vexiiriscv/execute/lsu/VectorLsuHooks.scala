@@ -19,7 +19,7 @@ class VectorLsuHooks(lsu: LsuPlugin, frontend: AguFrontend, ds: DecoderService) 
   require(addressAt == 0 && ctrlAt == wbAt, "vector elements require E0 address capture and control-stage writeback")
   lsu.vectorLsuLock.await()
   val port = lsu.vectorLsuPort
-  val ELEMENT = Payload(VectorLsuElement(lsu.vectorSplit, lsu.vectorBeat, lsu.vectorWordWidth))
+  val ELEMENT = Payload(VectorLsuElement(lsu.vectorSplit, lsu.vectorBeat, lsu.vectorWordWidth, lsu.vectorCheck))
   val DECODE_VECTOR = Payload(Bool())
   for (uop <- frontend.vectorOps) {
     layer(uop).mayFlushUpTo(ctrlAt).setCompletion(ctrlAt)
@@ -92,7 +92,7 @@ class VectorLsuHooks(lsu: LsuPlugin, frontend: AguFrontend, ds: DecoderService) 
   }
 
   // noBeat: outside a TLB refill or hazard, the word is not cacheable or one of the LSU's exception or trigger causes is set
-  def complete(e: CtrlLaneApi, trap: Bool, trapPort: Flow[Trap], data: Bits, storeBufferEmpty: Bool, raw: Bits, noBeat: Bool): Unit = {
+  def complete(e: CtrlLaneApi, trap: Bool, trapPort: Flow[Trap], data: Bits, storeBufferEmpty: Bool, raw: Bits, noBeat: Bool, checkFailure: Bool = null, checkHazard: Bool = null): Unit = {
     val element = e(ELEMENT)
     when(e.isValid && e(SEL) && e(VECTOR) && !element.last) { e.bypass(Global.COMMIT) := False }
     // Empty instructions finish without any cache, translation or IO access.
@@ -104,6 +104,11 @@ class VectorLsuHooks(lsu: LsuPlugin, frontend: AguFrontend, ds: DecoderService) 
       trapPort.exception := False
       trapPort.code := TrapReason.REDO
     }
+    if (lsu.vectorCheck) when(e(VECTOR) && element.check.enable && element.access) {
+      trap := checkFailure || checkHazard
+      trapPort.exception := False
+      trapPort.code := TrapReason.REDO
+    }
     port.foreach { p =>
       p.storeBufferEmpty := storeBufferEmpty
       p.rsp.valid := e.down.isFiring && e(SEL) && e(VECTOR)
@@ -111,6 +116,10 @@ class VectorLsuHooks(lsu: LsuPlugin, frontend: AguFrontend, ds: DecoderService) 
       if (lsu.vectorBeat) {
         p.rsp.raw := raw
         p.rsp.fallback := fallback
+      }
+      if (lsu.vectorCheck) {
+        p.rsp.check.enable := element.check.enable
+        p.rsp.check.slow := checkFailure && element.access
       }
       p.rsp.load := e(LOAD)
       p.rsp.access := element.access
