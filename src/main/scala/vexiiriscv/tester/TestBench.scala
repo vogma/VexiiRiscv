@@ -295,6 +295,8 @@ class TestOptions {
   var vectorSystemTrace = false
   var vectorPerfTrace = false
   var vectorDeferReports = -1
+  var vectorDeferMemory = -1
+  var vectorDeferHold = 0
   var vectorDeferEarly = false
   var vectorDeferFault = ""
   var vectorIrqInject = false
@@ -384,11 +386,17 @@ class TestOptions {
     opt[Int]("vector-defer-reports").validate(v => if(v >= 0 && v < Int.MaxValue) success else failure("vector report delay must be nonnegative and below Int.MaxValue"))
       .action { (v, c) => vectorDeferReports = v }
       .text("Delay tagged vector arithmetic reports by up to this many cycles, preserving FIFO order.")
+    opt[Int]("vector-defer-memory").validate(v => if(v >= 0 && v < Int.MaxValue) success else failure("vector memory report delay must be nonnegative and below Int.MaxValue"))
+      .action { (v, c) => vectorDeferMemory = v }
+      .text("Delay eligible vector memory reports by up to this many cycles; also tag vector arithmetic.")
+    opt[Int]("vector-defer-hold").validate(v => if(v >= 0 && v < Int.MaxValue) success else failure("vector memory report hold must be nonnegative and below Int.MaxValue"))
+      .action { (v, c) => vectorDeferHold = v }
+      .text("Hold the first eligible vector memory report for exactly this many cycles.")
     opt[Unit]("vector-defer-early").action { (v, c) => vectorDeferEarly = true }
       .text("Buffer tagged vector effects from execution until their owning commit.")
     opt[String]("vector-defer-fault").validate(v => if(v.nonEmpty && vexiiriscv.test.VectorTraceBuffer.faults.contains(v)) success else failure("unknown vector report fault"))
       .action { (v, c) => vectorDeferFault = v }
-      .text("Inject one vector report error: missing, duplicate, wrong-tag, late, before-defer.")
+      .text("Inject one vector report error: missing, duplicate, wrong-tag, late, before-defer, mem-missing, mem-late, mem-scalar, mem-reorder.")
     opt[Unit]("jtag-remote").unbounded().action { (v, c) => jtagRemote = true }
       .text("Enable remote JTAG; requires --debug-jtag-tap.")
     opt[Int]("memory-latency").action { (v, c) => dbusBaseLatency = v; ibusBaseLatency = v }
@@ -402,7 +410,12 @@ class TestOptions {
     opt[String]("spawn-process").unbounded().action { (v, c) => spawnProcess = Some(v) }
       .text("Start an external command and finish the simulation from its exit status.")
     checkConfig { _ => if(passPolicy == "all" && failPolicy == "all") failure("--pass-policy and --fail-policy cannot both be all") else success }
-    checkConfig { _ => if(vectorDeferFault.nonEmpty && !vectorDeferEarly) failure("--vector-defer-fault requires --vector-defer-early") else success }
+    checkConfig { _ =>
+      if(vectorDeferFault.startsWith("mem-") && vectorDeferMemory < 0) failure("memory report faults require --vector-defer-memory")
+      else if(vectorDeferFault.nonEmpty && !vectorDeferFault.startsWith("mem-") && !vectorDeferEarly) failure("arithmetic report faults require --vector-defer-early")
+      else if(vectorDeferHold != 0 && vectorDeferMemory < 0) failure("--vector-defer-hold requires --vector-defer-memory")
+      else success
+    }
   }
 
   def test(compiled : SimCompiled[TestBenchDut]): Unit = {
@@ -445,7 +458,12 @@ class TestOptions {
       val konataBackend = traceKonata.option(new Backend(new File(currentTestPath(), s"konata$i.log")))
       delayed(1)(konataBackend.foreach(_.spinalSimFlusher(10 * 10000))) // Delayed to ensure this is registered last
       val probe = new VexiiRiscvProbe(dut, konataBackend, withRvls, duts.vectorReports.get(i))
-      probe.vectorDeferReports = vectorDeferReports
+      probe.vectorDeferReports = if(vectorDeferMemory >= 0 && vectorDeferReports < 0) 0 else vectorDeferReports
+      probe.vectorDeferMemory = vectorDeferMemory
+      probe.vectorDeferHold = vectorDeferHold
+      require(vectorDeferMemory < 0 || duts.cores.size == 1 && probe.hartsCount == 1,
+        "--vector-defer-memory requires one hart")
+      require(vectorDeferMemory < 0 || probe.vectorMemoryEnabled, "--vector-defer-memory requires vector memory")
       probe.vectorDeferEarly = vectorDeferEarly
       probe.vectorDeferFault = vectorDeferFault
       require(!(probe.vectorQueue && vectorDeferEarly), "--vector-defer-early models a queue the RTL already has")
