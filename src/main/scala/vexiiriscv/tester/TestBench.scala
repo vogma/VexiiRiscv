@@ -242,7 +242,7 @@ object TestBench extends App {
     if(cpuCount > 1 && param.lsuL1Enable) param.lsuL1Coherency = true
 
     if(simConfig._backend == SpinalSimBackendSel.VERILATOR){
-      simConfig.withFstWave
+      if(testOpt.powerSaif) simConfig.withSaifWave else simConfig.withFstWave
     }
 
     println(s"With Vexiiriscv parm :\n - ${param.getName()}")
@@ -262,6 +262,7 @@ object TestBench extends App {
 class TestOptions {
   var dualSim = false // Double simulation, one ahead of the other which will trigger wave capture of the second simulation when it fail
   var traceWave = false
+  var powerSaif = false
   var traceKonata = false
   var traceRvlsLog = false
   var traceSpikeLog = false
@@ -325,6 +326,8 @@ class TestOptions {
       .text("Run a shadow simulation and capture its trace when the primary simulation fails.")
     opt[Unit]("with-wave").action { (v, c) => traceWave = true }
       .text("Enable waveform capture when tracing is enabled.")
+    opt[Unit]("power-saif").action { (v, c) => powerSaif = true; traceWave = true }
+      .text("Trace SAIF switching activity (Verilator >= 5.036, patched SpinalSim). Every write to the peripheral POWER_MARKER (0x100000C0) closes the current file and opens segNNNNNN.saif; segments.tsv lists them.")
     opt[Unit]("with-konata").action { (v, c) => traceKonata = true }
       .text("Enable Konata instruction tracing.")
     opt[Unit]("with-rvls-log").action { (v, c) => traceRvlsLog = true }
@@ -773,6 +776,25 @@ class TestOptions {
         for (id <- v.dispatchIds) if (v.dispatchWait(id).toBoolean) event("dispatch_wait", id, v.dispatchBits(id).toBigInt)
       }
       onSimEnd { out.close() }
+    }
+
+    // Per-segment SAIF: segment 0 is wave.saif from t=0 to the first marker;
+    // segment k starts at the k-th marker write. Times are sim time (10 per cycle).
+    if (powerSaif) {
+      val dir = currentTestPath()
+      val tsv = new java.io.PrintWriter(new File(dir, "segments.tsv"))
+      tsv.println("seg\tfile\tmarker\tsim_time\tcycle")
+      tsv.println("0\twave.saif\tstart\t0\t0")
+      tsv.flush()
+      var seg = 0
+      peripheral.powerMarkerListeners += { v =>
+        seg += 1
+        val name = f"seg$seg%06d.saif"
+        switchSimWave(new File(dir, name).getAbsolutePath)
+        val t = simTime()
+        tsv.println(f"$seg\t$name\t0x$v%08x\t$t\t${t / 10}")
+        tsv.flush()
+      }
     }
 
     val manager = IoDeviceManager()
