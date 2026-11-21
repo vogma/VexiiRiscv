@@ -66,8 +66,27 @@ class VectorSystemSignals(core: VexiiRiscv, plugin: VectorPlugin) extends Area {
   val vl = tap(core.host[vexiiriscv.execute.vector.VectorCsrService].vl)
 }
 
-class TestBenchDut(plugins : scala.collection.Seq[scala.collection.Seq[Hostable]], vectorPerfTrace: Boolean = false) extends Component {
+/**
+ * powerHarness (ARCS'27 gate-level power, docs/design/GATE_REPLAY.md H1): the cores are elaborated
+ * exactly as vexiiriscv.Generate does (native LSU-L1 ports, no LsuL1TlPlugin), and the native bus is
+ * bridged to TileLink here, outside the core.
+ */
+class TestBenchDut(
+    plugins : scala.collection.Seq[scala.collection.Seq[Hostable]],
+    vectorPerfTrace: Boolean = false,
+    powerHarness : Boolean = false,
+    powerGl : Boolean = false
+) extends Component {
+  // The TileLink opcode enums are named A..D, and Spinal allocates names case-insensitively in a
+  // scope every module shares, so a core signal named `a` (FpuSqrt) would be renamed `a_1` and the
+  // core would no longer match the hardened RTL by name. Rename the enums for this elaboration.
+  if (powerHarness) {
+    import spinal.lib.bus.tilelink.Opcode
+    Opcode.A.setName("TlOpcodeA"); Opcode.B.setName("TlOpcodeB"); Opcode.C.setName("TlOpcodeC"); Opcode.D.setName("TlOpcodeD")
+  }
   val cores = plugins.map(VexiiRiscv(_))
+  // The Verilog bind in shadow.sv observes this input and dumps SRAM counters.
+  val powerGlSnapshot = powerGl generate (in UInt(32 bits)).simPublic()
 
   val signal = Fiber patch {
     cores.foreach(_.getAllIo.foreach(_.simPublic()))
@@ -92,7 +111,15 @@ class TestBenchDut(plugins : scala.collection.Seq[scala.collection.Seq[Hostable]
   }
 
   val lsuL1TlBus = Fiber patch {
-    val buses = cores.flatMap(_.host.get[LsuL1TlPlugin].map(_.bus.get))
+    val buses = powerHarness match {
+      case false => cores.flatMap(_.host.get[LsuL1TlPlugin].map(_.bus.get))
+      case true => cores.flatMap(_.host.get[LsuL1Plugin].map { l1 =>
+        val tl = l1.logic.bus.toTilelink()
+        tl.setName("lsuL1Tl_" + l1.logic.bus.getName())
+        tl.simPublic()
+        tl
+      })
+    }
     buses.size match {
       case 0 => None
       case 1 => Some(buses.head)
@@ -135,12 +162,12 @@ class TestBenchDut(plugins : scala.collection.Seq[scala.collection.Seq[Hostable]
 object TestBench extends App {
   doIt()
 
-  def paramToPlugins(param : ParamSimple, hartId : Int = 0, systemHartCount : Int = 0): ArrayBuffer[Hostable] = {
+  def paramToPlugins(param : ParamSimple, hartId : Int = 0, systemHartCount : Int = 0, powerHarness : Boolean = false): ArrayBuffer[Hostable] = {
     val ret = param.plugins(hartId)
     if(param.lsuL1Bus == LsuL1BusEnum.native) ret.collectFirst{case p : LsuL1Plugin => p}.foreach{ p =>
       p.ackIdWidth = 8
       p.probeIdWidth = log2Up(p.writebackCount)
-      ret  += new LsuL1TlPlugin
+      if(!powerHarness) ret  += new LsuL1TlPlugin
     }
     val regions = ArrayBuffer(
       new PmaRegion{
@@ -196,12 +223,15 @@ object TestBench extends App {
       regions += imsicRegion(SizeMapping(0x24000000L, hartCount * 0x1000L))
       if (param.privParam.withSupervisor) regions += imsicRegion(SizeMapping(0x28000000L, hartCount * 0x40000L))
     }
+    // The power harness uses vexiiriscv.Generate's PMA (ParamSimple.defaultPma): the bench's extra
+    // 0x1000 region would change the PMA decode in the core.
+    if (powerHarness) ParamSimple.setPma(ret)
     ret.foreach{
-      case p: FetchCachelessPlugin => p.regions.load(regions)
-      case p: LsuCachelessPlugin => p.regions.load(regions)
-      case p: FetchL1Plugin => p.regions.load(regions)
-      case p: LsuPlugin => p.ioRegions.load(regions)
-      case p: LsuL1Plugin => p.regions.load(regions)
+      case p: FetchCachelessPlugin if !powerHarness => p.regions.load(regions)
+      case p: LsuCachelessPlugin if !powerHarness => p.regions.load(regions)
+      case p: FetchL1Plugin if !powerHarness => p.regions.load(regions)
+      case p: LsuPlugin if !powerHarness => p.ioRegions.load(regions)
+      case p: LsuL1Plugin if !powerHarness => p.regions.load(regions)
       case p: EmbeddedRiscvJtag => p.debugCd = ClockDomain.current.copy(reset = Bool().setName("debugReset"))
       case _ =>
     }
@@ -209,14 +239,23 @@ object TestBench extends App {
     ret
   }
 
-  def makeDut(param : ParamSimple, cpuCount : Int, vectorPerfTrace: Boolean = false): TestBenchDut = {
+  def makeDut(param : ParamSimple, cpuCount : Int, vectorPerfTrace: Boolean = false, powerHarness : Boolean = false, powerGl : Boolean = false): TestBenchDut = {
     require(cpuCount >= 1, "cpuCount must be at least 1")
+    if (powerHarness) {
+      require(cpuCount == 1, "--power-harness supports one CPU")
+      require(param.lsuL1Enable && param.lsuL1Bus == LsuL1BusEnum.native && !param.lsuL1Coherency, "--power-harness needs a non-coherent native LSU L1 bus")
+    }
     if (cpuCount > 1) {
       require(param.fetchBus == FetchBusEnum.native, "Only native fetch bus supported multicore TestBench")
       require(param.lsuBus == LsuBusEnum.native, "Only native LSU bus supported multicore TestBench")
       if (param.lsuL1Enable) require(param.lsuL1Bus == LsuL1BusEnum.native, "Only native LSU L1 bus supported multicore TestBench")
     }
-    new TestBenchDut((0 until cpuCount).map(hartId => paramToPlugins(param, hartId * param.hartCount, cpuCount * param.hartCount)), vectorPerfTrace)
+    new TestBenchDut(
+      (0 until cpuCount).map(hartId => paramToPlugins(param, hartId * param.hartCount, cpuCount * param.hartCount, powerHarness)),
+      vectorPerfTrace,
+      powerHarness,
+      powerGl
+    )
   }
 
   def doIt(param : ParamSimple = new ParamSimple()) {
@@ -244,10 +283,25 @@ object TestBench extends App {
     if(simConfig._backend == SpinalSimBackendSel.VERILATOR){
       if(testOpt.powerSaif) simConfig.withSaifWave else simConfig.withFstWave
     }
+    testOpt.powerGlDir.foreach { dir =>
+      require(testOpt.powerHarness && !testOpt.dualSim, "--power-gl needs --power-harness and a single simulation")
+      require(simConfig._backend == SpinalSimBackendSel.VERILATOR, "--power-gl needs Verilator")
+      for (name <- Seq("VexiiRiscv_gl.v", "stdcells.v", "gl_sram.sv", "sram_wrappers.sv", "shadow.sv")) {
+        val source = new File(dir, name)
+        require(source.isFile, s"missing gate-level source: $source")
+        simConfig.addRtl(source.getAbsolutePath)
+      }
+      simConfig.addSimulatorFlag("--x-initial 0")
+      simConfig.addSimulatorFlag("-Wno-PINMISSING -Wno-MULTIDRIVEN")
+      simConfig.fewOptimisation
+      sys.env.get("POWER_GL_CACHE_PATH").foreach(simConfig.cachePath)
+      if (testOpt.powerSaif) simConfig.addSimulatorFlag("--trace-underscore")
+      if (!testOpt.traceWave) simConfig._waveFormat = spinal.sim.WaveFormat.NONE
+    }
 
     println(s"With Vexiiriscv parm :\n - ${param.getName()}")
     val compiled = TestBench.synchronized { // To avoid to many calls at the same time
-      simConfig.compile(makeDut(param, cpuCount, testOpt.vectorPerfTrace))
+      simConfig.compile(makeDut(param, cpuCount, testOpt.vectorPerfTrace, testOpt.powerHarness, testOpt.powerGlDir.nonEmpty))
     }
     testOpt.test(compiled)
     Thread.sleep(10)
@@ -263,6 +317,10 @@ class TestOptions {
   var dualSim = false // Double simulation, one ahead of the other which will trigger wave capture of the second simulation when it fail
   var traceWave = false
   var powerSaif = false
+  var powerHarness = false
+  var powerGlDir = Option.empty[File]
+  var powerGlSmokeCycles = Option.empty[Long]
+  var lsuTlLog = Option.empty[String]
   var traceKonata = false
   var traceRvlsLog = false
   var traceSpikeLog = false
@@ -328,6 +386,15 @@ class TestOptions {
       .text("Enable waveform capture when tracing is enabled.")
     opt[Unit]("power-saif").action { (v, c) => powerSaif = true; traceWave = true }
       .text("Trace SAIF switching activity (Verilator >= 5.036, patched SpinalSim). Every write to the peripheral POWER_MARKER (0x100000C0) closes the current file and opens segNNNNNN.saif; segments.tsv lists them.")
+    opt[Unit]("power-harness").action { (v, c) => powerHarness = true }
+      .text("Gate-level power harness: elaborate the core as vexiiriscv.Generate does (native LSU-L1 bus, TileLink bridge outside the core) and boot from the reset vector through a jump to the start symbol written there, instead of forcing the PC after reset.")
+    opt[File]("power-gl").action { (v, c) => powerGlDir = Some(v) }
+      .text("Attach the prepared routed netlist as a checked shadow of the power harness.")
+    opt[Long]("power-gl-smoke-cycles").validate(v => if (v > 0 && v <= 1000000) success else failure("expected 1–1000000 cycles"))
+      .action { (v, c) => powerGlSmokeCycles = Some(v) }
+      .text("End the gate-level smoke test after this many cycles.")
+    opt[String]("lsu-tl-log").action { (v, c) => lsuTlLog = Some(v) }
+      .text("Log every TileLink A-channel transaction of the LSU-L1 memory agent (cycle, opcode, source, address, size, data) to the given file.")
     opt[Unit]("with-konata").action { (v, c) => traceKonata = true }
       .text("Enable Konata instruction tracing.")
     opt[Unit]("with-rvls-log").action { (v, c) => traceRvlsLog = true }
@@ -417,6 +484,7 @@ class TestOptions {
       if(vectorDeferFault.startsWith("mem-") && vectorDeferMemory < 0) failure("memory report faults require --vector-defer-memory")
       else if(vectorDeferFault.nonEmpty && !vectorDeferFault.startsWith("mem-") && !vectorDeferEarly) failure("arithmetic report faults require --vector-defer-early")
       else if(vectorDeferHold != 0 && vectorDeferMemory < 0) failure("--vector-defer-hold requires --vector-defer-memory")
+      else if (powerGlSmokeCycles.nonEmpty && powerGlDir.isEmpty) failure("--power-gl-smoke-cycles requires --power-gl")
       else success
     }
   }
@@ -433,10 +501,41 @@ class TestOptions {
     val fsmTasks =  mutable.Queue[FsmTask]()
     for(gen <- fsmTasksGen) fsmTasks += gen()
     val cd = dut.clockDomain.withSyncReset()
+    var glSnapshot = 0L
+    def snapshotGl(): Unit = if (powerGlDir.nonEmpty) {
+      glSnapshot += 1
+      duts.powerGlSnapshot #= glSnapshot
+    }
+    if (powerGlDir.nonEmpty) duts.powerGlSnapshot #= 0
     cd.forkStimulus(10)
     simSpeedPrinter.foreach(cd.forkSimSpeedPrinter)
 
     failAfter.foreach(delayed(_)(simFailure("Reached Timeout")))
+    // Gate-level runs take hours: report the position every 100k cycles
+    // (one wake-up per report, so no per-cycle JVM cost).
+    if (powerGlDir.nonEmpty) fork {
+      val period = 100000
+      val start = System.nanoTime()
+      var last = start
+      var cycle = 0L
+      while (true) {
+        cd.waitSampling(period)
+        cycle += period
+        val now = System.nanoTime()
+        println(f"POWER GL progress cycle=$cycle elapsed_s=${(now - start) * 1e-9}%.0f rate=${period / ((now - last) * 1e-9)}%.0f")
+        last = now
+      }
+    }
+    powerGlSmokeCycles.foreach { cycles =>
+      // Take the final snapshot off the sampling edge and let it reach Verilator.
+      delayed(cycles * 10 + 1) {
+        snapshotGl()
+        delayed(1) {
+          println(s"POWER GL SMOKE PASS cycles=$cycles")
+          simSuccess()
+        }
+      }
+    }
 
 //    fork{
 //      while(true){
@@ -581,7 +680,30 @@ class TestOptions {
 
       duts.cores.zip(probes).foreach { case (dut, dutProbe) =>
         val hartId = dutProbe.hartsIds.head
-        hartStartSymbol.get(hartId).orElse(startSymbol).foreach { symbol => fork {
+        if (powerHarness) hartStartSymbol.get(hartId).orElse(startSymbol).foreach { symbol =>
+          val mask = if (xlen == 32) 0xFFFFFFFFl else -1l
+          val pc = (elf.getSymbolAddress(symbol) + startSymbolOffset) & mask
+          val reset = dut.host[vexiiriscv.fetch.PcPlugin].resetVector.toLong & mask
+          if (pc != reset) {
+            elf.foreachSection { section =>
+              val h = section.header
+              val lo = h.sh_addr & 0xFFFFFFFFl
+              if ((h.sh_flags & net.fornwall.jelf.ElfSectionHeader.FLAG_ALLOC) != 0 && h.sh_size > 0 && lo < reset + 4 && reset < lo + h.sh_size)
+                throw new Exception(f"--power-harness: an ELF section at 0x$lo%x covers the reset vector 0x$reset%x")
+            }
+            val off = pc - reset
+            assert(off % 2 == 0 && off >= -(1l << 20) && off < (1l << 20), f"--power-harness: start 0x$pc%x out of JAL range of 0x$reset%x")
+            val i = off.toInt
+            val jal = (((i >> 20) & 1) << 31) | (((i >> 1) & 0x3ff) << 21) | (((i >> 11) & 1) << 20) | (((i >> 12) & 0xff) << 12) | 0x6f
+            mem.write(reset, jal)
+            val bytes = ByteBuffer.allocate(4).putInt(jal).array.reverse
+            if (withRvlsCheck) rvls.loadBytes(reset, bytes)
+            tracerFile.foreach(_.loadBytes(reset, bytes))
+            println(f"power harness: hart $hartId boots at 0x$reset%x, jal 0x$jal%08x to 0x$pc%x")
+          }
+          dutProbe.backends.foreach(_.setPc(hartId, reset))
+        }
+        if (!powerHarness) hartStartSymbol.get(hartId).orElse(startSymbol).foreach { symbol => fork {
           val pc = elf.getSymbolAddress(symbol) + startSymbolOffset
 
           waitUntil(cd.resetSim.toBoolean == false); sleep(1)
@@ -634,7 +756,11 @@ class TestOptions {
               val failed = hartIds.filter(states(_) == -1).map(hartId => s"$hartId=${failSymbols(hartId)}").mkString(", ")
               simFailure(s"Software reached the fail symbol on hart(s): $failed")
             } else if(passReached) {
-              afterVectorDrain(checkedSuccess())
+              afterVectorDrain {
+                snapshotGl()
+                if (powerGlDir.nonEmpty) delayed(1)(checkedSuccess())
+                else checkedSuccess()
+              }
             }
           }
         }
@@ -777,6 +903,7 @@ class TestOptions {
       }
       onSimEnd { out.close() }
     }
+    if (powerGlDir.nonEmpty) peripheral.powerMarkerListeners += { _ => snapshotGl() }
 
     // Per-segment SAIF: segment 0 is wave.saif from t=0 to the first marker;
     // segment k starts at the k-th marker write. Times are sim time (10 per cycle).
@@ -1232,11 +1359,17 @@ class TestOptions {
     }
 
     val lsul1 = duts.lsuL1TlBus.get map (bus => new Area{
+      val tlLog = lsuTlLog.map(f => new PrintWriter(new File(f)))
+      tlLog.foreach(w => onSimEnd(w.close()))
       val ma = new MemoryAgent(bus, cd, seed = 0, randomProberFactor = if(dbusReadyFactor < 1.0) 0.2f else 0.0f, memArg = Some(mem))(null) {
         driver.driver.setFactor(dbusReadyFactor)
         val checker = if (monitor.bus.p.withBCE) Checker(monitor)
         override def checkAddress(address: Long) = address >= 0x20000000 || address >= 0x1000 && address < 0x2000
         override def delayOnA(a: TransactionA) = {
+          tlLog.foreach { w =>
+            val data = if (a.data == null) "-" else a.data.map(b => f"${b & 0xff}%02x").mkString
+            w.println(f"${simTime() / 10}%d ${a.opcode} ${a.source}%d ${a.address.toLong}%08x ${a.size}%d $data")
+          }
 //          if(a.address == 0x81820000l){
 //            println(f"miaou ${mem.readByteAsInt(0x817FFFF3l)}%x")
 //            println(s"\n!! $simTime ${a.opcode.getName} ${a.data}")
