@@ -117,6 +117,11 @@ class TestBenchDut(
         val tl = l1.logic.bus.toTilelink()
         tl.setName("lsuL1Tl_" + l1.logic.bus.getName())
         tl.simPublic()
+        // The simulation agents drive the slave side of this bridge, as for the core inputs.
+        val slaveDriven = Seq(tl.a.ready, tl.d.valid) ++ tl.d.payload.flatten ++
+          Option(tl.b).toSeq.flatMap(b => b.valid +: b.payload.flatten) ++
+          Option(tl.c).map(_.ready) ++ Option(tl.e).map(_.ready)
+        slaveDriven.foreach(_.addTag(allowFloating))
         tl
       })
     }
