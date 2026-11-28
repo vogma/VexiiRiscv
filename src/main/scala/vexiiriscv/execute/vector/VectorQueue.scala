@@ -10,7 +10,8 @@ case class VectorWordProgress(p: VectorRegFileParam, tagWidth: Int) extends Bund
 
 // One accepted arithmetic instruction: the command of the unit that runs it and its tag
 case class VectorQueueEntry(p: VectorRegFileParam, xlen: Int, tagWidth: Int, slides: Boolean = false,
-                            beatCompress: Boolean = false, overlap: Boolean = false, beatMul: Boolean = false, chaining: Boolean = false) extends Bundle {
+                            beatCompress: Boolean = false, overlap: Boolean = false, beatMul: Boolean = false, chaining: Boolean = false,
+                            engineSlots: Int = 0) extends Bundle {
   val shadow = chaining generate Bool()
   val element = Bool()
   val arith = VectorArithmeticCmd(p, xlen, slides, beatCompress, beatMul)
@@ -18,6 +19,7 @@ case class VectorQueueEntry(p: VectorRegFileParam, xlen: Int, tagWidth: Int, sli
   val tag = UInt(tagWidth bits)
   // Registers the instruction reads and writes, whole registers; used by overlapped issue only
   val reads, writes = overlap generate Bits(32 bits)
+  val engine = (engineSlots > 0) generate Bits(engineSlots bits) // memory transfers that were live at accept, all older
 }
 
 /**
@@ -31,20 +33,21 @@ case class VectorQueueEntry(p: VectorRegFileParam, xlen: Int, tagWidth: Int, sli
  */
 class VectorQueue(p: VectorRegFileParam, xlen: Int, val depth: Int, slides: Boolean = false, beatCompress: Boolean = false,
                   val overlap: Boolean = false, beatMul: Boolean = false, val chaining: Boolean = false,
-                  val classOverlap: Boolean = false, val memoryOverlap: Boolean = false) extends Area {
+                  val classOverlap: Boolean = false, val memoryOverlap: Boolean = false, val engineSlots: Int = 0) extends Area {
   require(!chaining || overlap)
   require(!memoryOverlap || overlap)
   require(!classOverlap || beatMul && overlap)
   require(depth >= 1 && depth <= 4)
+  require(engineSlots == 0 || memoryOverlap)
   val capacity = depth + 1
   val tagWidth = 3 // 2^3 > depth + 1, so no tag is reused while outstanding
 
-  val push = Flow(VectorQueueEntry(p, xlen, tagWidth, slides, beatCompress, overlap, beatMul, chaining)) // accept; the queue sets its tag
+  val push = Flow(VectorQueueEntry(p, xlen, tagWidth, slides, beatCompress, overlap, beatMul, chaining, engineSlots)) // accept; the queue sets its tag
   val done = Bool() // the running unit's done, one per instruction in accept order
   val beatReady = overlap generate Bool() // the beat unit can take a command behind the running ones
   val beatTailMultiply = classOverlap generate Bool() // the beat unit is issuing a multiply command
 
-  val entries = Vec.fill(depth)(Reg(VectorQueueEntry(p, xlen, tagWidth, slides, beatCompress, overlap, beatMul, chaining)))
+  val entries = Vec.fill(depth)(Reg(VectorQueueEntry(p, xlen, tagWidth, slides, beatCompress, overlap, beatMul, chaining, engineSlots)))
   val count = Reg(UInt(log2Up(depth + 1) bits)) init(0)
   val ptrWidth = log2Up(depth) max 1
   val readPtr, writePtr = Reg(UInt(ptrWidth bits)) init(0)
@@ -81,7 +84,16 @@ class VectorQueue(p: VectorRegFileParam, xlen: Int, val depth: Int, slides: Bool
       else if (beatMul) !running && !of(head) && beatReady && !admissionHazard && sameClass
       else !running && !of(head) && beatReady && !admissionHazard
   }
-  val pop = if (overlap) count =/= 0 && (!running || serial.behind) else count =/= 0 && !running
+  // Committed memory transfers older than the head: it starts once none writes what it reads or writes and none
+  // still reads what it writes, at register level
+  val engine = (engineSlots > 0) generate new Area {
+    val live, done = Bits(engineSlots bits) // a slot holds a transfer; it finished this cycle
+    val writes, reads = Vec.fill(engineSlots)(Bits(32 bits))
+    val hazard = (0 until engineSlots).map(k => head.engine(k) && live(k) &&
+      ((head.writes & (writes(k) | reads(k))) | (head.reads & writes(k))).orR).orR
+  }
+  val pop = if (engineSlots > 0) count =/= 0 && (!running || serial.behind) && !engine.hazard
+    else if (overlap) count =/= 0 && (!running || serial.behind) else count =/= 0 && !running
 
   when(push.valid) {
     at(writePtr) := push.payload
@@ -173,17 +185,29 @@ class VectorQueue(p: VectorRegFileParam, xlen: Int, val depth: Int, slides: Bool
       !((memReads | memWrites) & pendingWrites).orR && !(memWrites & pendingReads).orR
   }
 
+  // Registers each live tag still reads and writes, for the age snapshot of a committed memory transfer
+  val tags = (engineSlots > 0) generate new Area {
+    val waiting = (0 until (1 << tagWidth)).map(t => (0 until depth).map(k => memory.occupied(k) && entries(k).tag === t))
+    val live = B((0 until (1 << tagWidth)).map(t => serial.valid(t) || waiting(t).orR))
+    val writes = Vec((0 until (1 << tagWidth)).map(t => (serial.valid(t) ? serial.writes(t) | B(0, 32 bits)) |
+      (0 until depth).map(k => waiting(t)(k) ? entries(k).writes | B(0, 32 bits)).reduce(_ | _)))
+    val reads = Vec((0 until (1 << tagWidth)).map(t => ((serial.valid(t) && !memory.released(t)) ? memory.reads(t) | B(0, 32 bits)) |
+      (0 until depth).map(k => waiting(t)(k) ? entries(k).reads | B(0, 32 bits)).reduce(_ | _)))
+    val completed = complete ? UIntToOh(runningTag, 1 << tagWidth) | B(0, 1 << tagWidth bits)
+    for (e <- entries; k <- 0 until engineSlots) when(engine.done(k)) { e.engine(k) := False }
+  }
+
   val countNext = count + U(push.valid) - U(pop)
   val executingNext = executing + U(pop).resized - U(complete).resized
   count := countNext
   executing := executingNext
-  val full = RegNext(countNext.resize(executingNext.getWidth + 1) + executingNext === capacity) init(False)
+  val full = RegNext(if (engineSlots > 0) countNext.resize(executingNext.getWidth + 1) + executingNext === capacity || countNext === depth else countNext.resize(executingNext.getWidth + 1) + executingNext === capacity) init(False) // a head waiting on the engine can leave every slot waiting
   val idle = RegNext(countNext === 0 && executingNext === 0) init(True)
 
   assert(!(push.valid && full), "vector instruction accepted into a full queue")
   assert(!(push.valid && count === depth && !pop), "vector queue entry overwritten")
   assert(count <= depth && executing <= capacity, "vector queue over capacity")
-  assert(!(full =/= (count.resize(executing.getWidth + 1) + executing === capacity)), "vector queue full flag out of step")
+  assert(!(full =/= (count.resize(executing.getWidth + 1) + executing === capacity || Bool(engineSlots > 0) && count === depth)), "vector queue full flag out of step")
   assert(!(idle =/= (count === 0 && !running)), "vector queue idle flag out of step")
   if (!overlap) assert(executing <= 1, "vector instructions overlap without overlapped issue")
   else {

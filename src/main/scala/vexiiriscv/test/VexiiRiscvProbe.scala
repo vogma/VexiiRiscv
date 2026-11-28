@@ -69,6 +69,7 @@ class VexiiRiscvProbe(cpu : VexiiRiscv, kb : Option[konata.Backend], var withRvl
   var checkLiveness = true
   var livenessThreshold = 32000l
   var vectorDeferReports = -1
+  val vectorEngine = cpu.host.get[VectorPlugin].exists(_.memoryDecoupled)
   var vectorDeferMemory = -1
   var vectorDeferHold = 0
   var vectorDeferEarly = false
@@ -79,8 +80,13 @@ class VexiiRiscvProbe(cpu : VexiiRiscv, kb : Option[konata.Backend], var withRvl
   val vectorVsAtCommit = cpu.host.get[VectorPlugin].exists(_.noFence)
   // Vector memory may run behind older accepted instructions: only their committed, completed prefix is reported first
   val vectorMemoryOverlap = cpu.host.get[VectorPlugin].exists(_.memoryOverlap)
-  def withVectorDeferral = vectorDeferReports >= 0 || vectorDeferMemory >= 0 || vectorDeferEarly || vectorQueue
-  def vectorIdle = vwb.forall(v => v.queueIdle == null || v.queueIdle.toBoolean)
+  // vcpop.m, vfirst.m and vmv.x.s may commit behind older accepted instructions that write none of their sources
+  val vectorScalarSources = cpu.host.get[VectorPlugin].exists(_.scalarSources)
+  def isVectorScalarResult(i: Long): Boolean = (i & 0xFC00707FL) == 0x40002057L && Set(0, 16, 17).contains(((i >> 15) & 0x1F).toInt)
+  def withVectorMemoryDeferral = vectorEngine || vectorDeferMemory >= 0
+  def withVectorDeferral = vectorDeferReports >= 0 || withVectorMemoryDeferral || vectorDeferEarly || vectorQueue || vectorEngine
+  def vectorIdle = vwb.forall(v => (v.queueIdle == null || v.queueIdle.toBoolean) &&
+    (v.engineTaps == null || !v.engineTaps.busy.toBoolean))
   // Cycles in which each queue coverage event of the RTL was seen
   val vectorQueueEventNames = List("full", "acceptPop", "acceptComplete", "otherFreeze", "csrHold", "trapHold", "debugHold", "xretHold")
   val vectorQueueEvents = Array.fill(vectorQueueEventNames.size)(0L)
@@ -191,6 +197,10 @@ class VexiiRiscvProbe(cpu : VexiiRiscv, kb : Option[konata.Backend], var withRvl
       hart.vectorReports.drain()
       println(s"Vector reports hart ${hart.hartId}: ${hart.vectorReports.stats}")
     }
+    if(vectorEngine) harts.foreach { hart =>
+      require(hart.vectorEngineTags.forall(_.isEmpty), "unfinished vector engine slot at end of run")
+      println(s"Vector engine hart ${hart.hartId}: commits=${hart.vectorEngineCommits} accesses=${hart.vectorEngineAccesses} writes=${hart.vectorEngineWrites} done=${hart.vectorEngineDone}")
+    }
     if(vectorQueue) println("Vector queue events: " + vectorQueueEventNames.zip(vectorQueueEvents).map { case (n, c) => s"$n=$c" }.mkString(" "))
     backends.foreach(_.finish())
   }
@@ -282,10 +292,12 @@ class VexiiRiscvProbe(cpu : VexiiRiscv, kb : Option[konata.Backend], var withRvl
     var vectorRecord: VectorRecord = null
     val vectorStores = mutable.Map[Int, VectorAccess]()
     val liveVectorStoreIds = mutable.Set[Int]()
-    lazy val vectorReports = new VectorTraceBuffer(hartId, () => backends.toVector, math.max(0, vectorDeferReports), 0x564543L + hartId, vectorDeferFault, math.max(0, vectorDeferMemory), vectorDeferHold)
+    lazy val vectorReports = new VectorTraceBuffer(hartId, () => backends.toVector, math.max(0, vectorDeferReports), 0x564543L + hartId, vectorDeferFault, math.max(0, vectorDeferMemory), vectorDeferHold, memoryPastArithmetic = vectorEngine)
 
     // The trace tag of each RTL queue tag, set when the RTL accepts the instruction
     val vectorRtlTags = Array.fill[Option[Int]](8)(None)
+    val vectorEngineTags = Array.fill[Option[Int]](4)(None)
+    var vectorEngineCommits, vectorEngineAccesses, vectorEngineWrites, vectorEngineDone = 0L
     var vectorQueueAccepts = 0L
 
     def vectorTag(uop: MicroOpCtx): Int = {
@@ -295,7 +307,7 @@ class VexiiRiscvProbe(cpu : VexiiRiscv, kb : Option[konata.Backend], var withRvl
 
     def openVector(uop: MicroOpCtx): VectorRecord = {
       if(vectorRecord == null) {
-        val candidate = vectorDeferMemory >= 0 && VectorTraceBuffer.unitStride(uop.instruction)
+        val candidate = withVectorMemoryDeferral && VectorTraceBuffer.unitStride(uop.instruction)
         if(withVectorDeferral && !candidate) {
           if(vectorMemoryOverlap) vectorReports.flushReadyPrefix() else vectorReports.drain(committedOnly = true)
         }
@@ -334,13 +346,13 @@ class VexiiRiscvProbe(cpu : VexiiRiscv, kb : Option[konata.Backend], var withRvl
       }
     }
 
-    def beforeScalar(address: Long, length: Int): Unit = if(vectorDeferMemory >= 0) {
+    def beforeScalar(address: Long, length: Int): Unit = if(withVectorMemoryDeferral) {
       vectorReports.beforeScalar(address, length)
       if(vectorRecord != null && vectorRecord.candidate &&
         (vectorRecord.loads ++ vectorRecord.stores).exists(_.overlaps(address, length))) flushVectorAccesses()
     }
 
-    def canDeferMemory(uop: MicroOpCtx): Boolean = vectorDeferMemory >= 0 && vectorRecord != null &&
+    def canDeferMemory(uop: MicroOpCtx): Boolean = withVectorMemoryDeferral && vectorRecord != null &&
       (vectorRecord.uop eq uop) && vectorRecord.candidate && uop.didCommit && vectorRecord.config.isEmpty && uop.ioAccesses.isEmpty &&
       (vectorRecord.loads.nonEmpty || vectorRecord.stores.nonEmpty) && (!vectorMemoryOverlap || vectorReports.committedDone)
 
@@ -363,7 +375,7 @@ class VexiiRiscvProbe(cpu : VexiiRiscv, kb : Option[konata.Backend], var withRvl
         for((reg, mask, data) <- record.writes) vectorReports.write(tag.get, reg, mask, data)
         vectorReports.completeMemory(tag.get)
       } else {
-        if(vectorDeferMemory >= 0) {
+        if(withVectorMemoryDeferral) {
           if(vectorMemoryOverlap) { vectorReports.flushReadyPrefix(); vectorReports.drain(committedOnly = true, memoryOnly = true) }
           else vectorReports.drain(committedOnly = true)
           flushVectorAccesses()
@@ -410,8 +422,10 @@ class VexiiRiscvProbe(cpu : VexiiRiscv, kb : Option[konata.Backend], var withRvl
         )
         // RV32 with 8-byte vector elements: IO elements take an access fault where Spike performs the access
         if (cpu.host.get[VectorLsuService].exists(s => s.withVector && s.vectorElen == 64) && get(Riscv.LSLEN) < 64) tracer.setPolicy(hartId, "ioWideFault=1")
-        if (vectorMemoryOverlap || vectorDeferMemory >= 0) tracer.setPolicy(hartId, "memoryBehindDeferred=1")
-        if (vectorDeferMemory >= 0) tracer.setPolicy(hartId, "scalarBehindDeferredMemory=1")
+        if (vectorMemoryOverlap || withVectorMemoryDeferral) tracer.setPolicy(hartId, "memoryBehindDeferred=1")
+        if (vectorScalarSources) tracer.setPolicy(hartId, "scalarBehindDeferred=1")
+        if (withVectorMemoryDeferral) tracer.setPolicy(hartId, "scalarBehindDeferredMemory=1")
+        if (vectorEngine) tracer.setPolicy(hartId, "memoryPastDeferred=1")
         cpu.host.get[PmpPlugin].filter(p => p.p.pmpSize > 0 && p.p.granularity != 4096).foreach(p => tracer.setPolicy(hartId, s"pmpGranularity=${p.p.granularity}"))
         val pc = if(xlen == 32) 0x80000000l else 0x80000000l
         tracer.setPc(hartId, pc)
@@ -453,7 +467,7 @@ class VexiiRiscvProbe(cpu : VexiiRiscv, kb : Option[konata.Backend], var withRvl
     val pc = uop.pc
     val instruction = uop.instruction
     var traceTag = Option.empty[Int]
-    var accessHeld = vectorDeferMemory >= 0
+    var accessHeld = withVectorMemoryDeferral
     val accessEvents = ArrayBuffer[TraceBackend => Unit]()
     val loads, stores = ArrayBuffer[VectorAccess]()
     val writes = ArrayBuffer[(Int, Array[Byte], Array[Byte])]()
@@ -508,6 +522,7 @@ class VexiiRiscvProbe(cpu : VexiiRiscv, kb : Option[konata.Backend], var withRvl
 
     var vectorValid = false
     var vectorTag = Option.empty[Int]
+    var vectorMemoryTag = Option.empty[Int]
     var vectorDirty = false
     var vectorVxsat = 0
     val vectorCsrWrites = ArrayBuffer[(Int, Long)]() // Implicit vl, vtype, vstart updates
@@ -591,6 +606,7 @@ class VexiiRiscvProbe(cpu : VexiiRiscv, kb : Option[konata.Backend], var withRvl
       lsuAmo = false
       vectorValid = false
       vectorTag = None
+      vectorMemoryTag = None
       vectorDirty = false
       vectorVxsat = 0
       vectorCsrWrites.clear()
@@ -619,7 +635,7 @@ class VexiiRiscvProbe(cpu : VexiiRiscv, kb : Option[konata.Backend], var withRvl
   def checkPipelines(): Unit = {
     import proxies._
     val queueEvents = ArrayBuffer[() => Unit]()
-    def queueEvent(event: () => Unit): Unit = if(vectorDeferMemory >= 0) queueEvents += event else event()
+    def queueEvent(event: () => Unit): Unit = if(withVectorMemoryDeferral) queueEvents += event else event()
 
     for (fetch <- proxies.fetchs) if (fetch.fire.toBoolean) {
       val hart = harts(fetch.hartd.toInt)
@@ -782,6 +798,35 @@ class VexiiRiscvProbe(cpu : VexiiRiscv, kb : Option[konata.Backend], var withRvl
         val events = v.queueEvents.toInt
         if(events != 0) for(i <- vectorQueueEvents.indices if (events >> i & 1) != 0) vectorQueueEvents(i) += 1
       }
+      if(vectorEngine) {
+        val hart = harts(0)
+        val e = v.engineTaps
+        require(!e.error.toBoolean, "vector engine reported a bus error")
+        if(e.access.toBoolean) {
+          val tag = hart.vectorEngineTags(e.accessSlot.toInt).get
+          val address = e.accessAddress.toLong
+          val data = e.accessData.toBigInt.toBytes(e.accessData.getWidth)
+          val enabled = e.accessMask.toBigInt
+          if(e.accessStore.toBoolean) {
+            val id = hart.vectorReports.allocateStoreId()
+            val mask = enabled.toBytes(((data.length + 7) / 8) * 8)
+            hart.vectorReports.store(tag, id, address, data, mask)
+            hart.vectorReports.broadcast(tag, id)
+          } else {
+            // Report only enabled lanes, grouping adjacent bytes into one access.
+            var i = 0
+            while(i < data.length) {
+              if(!enabled.testBit(i)) i += 1
+              else {
+                val first = i
+                while(i < data.length && enabled.testBit(i)) i += 1
+                hart.vectorReports.load(tag, address + first, data.slice(first, i))
+              }
+            }
+          }
+          hart.vectorEngineAccesses += 1
+        }
+      }
       if(vectorQueue && v.queueAccept.toBoolean) {
         val hart = harts(0)
         val uop = hart.microOp(v.uopId.toInt)
@@ -811,7 +856,11 @@ class VexiiRiscvProbe(cpu : VexiiRiscv, kb : Option[konata.Backend], var withRvl
           mask(index / 8) = (mask(index / 8) | (1 << (index % 8))).toByte
         }
         val write = (reg, mask, vectorShadow(reg).clone())
-        if((if(vectorMemoryOverlap) v.memoryWrite else v.memoryComplete).toBoolean) harts(0).openVector(harts(0).microOp(v.memoryUopId.toInt)).writes += write
+        if(vectorEngine && v.engineTaps.write.toBoolean) {
+          val hart = harts(0)
+          hart.vectorReports.write(hart.vectorEngineTags(v.engineTaps.writeSlot.toInt).get, reg, mask, write._3)
+          hart.vectorEngineWrites += 1
+        } else if((if(vectorMemoryOverlap) v.memoryWrite else v.memoryComplete).toBoolean) harts(0).openVector(harts(0).microOp(v.memoryUopId.toInt)).writes += write
         else {
           val hart = harts(0)
           val uop = hart.microOp(v.uopId.toInt)
@@ -848,11 +897,11 @@ class VexiiRiscvProbe(cpu : VexiiRiscv, kb : Option[konata.Backend], var withRvl
         // Saturation only ever sets the sticky vxsat; report it when it changes
         if (v.vxsatSet.toBoolean && !v.vxsat.toBoolean && !(vectorQueue && v.queueComplete.toBoolean)) uop.vectorCsrWrites += 0x009 -> 1L
       }
-      if(v.memoryComplete.toBoolean && v.vstartValid.toBoolean) {
+      if(v.memoryComplete.toBoolean && v.vstartValid.toBoolean && !(vectorEngine && v.engineTaps.commit.toBoolean)) {
         val hart = harts(0)
         hart.openVector(hart.microOp(v.memoryUopId.toInt)).vstart = Some(v.vstartValue.toLong)
       }
-      if(v.memoryComplete.toBoolean && v.configValid.toBoolean) {
+      if(v.memoryComplete.toBoolean && v.configValid.toBoolean && !(vectorEngine && v.engineTaps.commit.toBoolean)) {
         val hart = harts(0)
         hart.openVector(hart.microOp(v.memoryUopId.toInt)).config = Some((v.configVl.toLong, v.configVtype.toLong))
       }
@@ -1003,6 +1052,32 @@ class VexiiRiscvProbe(cpu : VexiiRiscv, kb : Option[konata.Backend], var withRvl
         }
       }
     }
+    for(v <- vwb if vectorEngine) {
+      val hart = harts(0)
+      val e = v.engineTaps
+      if(e.done.toBoolean) {
+        val slot = e.doneSlot.toInt
+        hart.vectorReports.completeMemory(hart.vectorEngineTags(slot).get)
+        hart.vectorEngineTags(slot) = None
+        hart.vectorEngineDone += 1
+      }
+      if(e.commit.toBoolean) {
+        val slot = e.commitSlot.toInt
+        val uop = hart.microOp(v.memoryUopId.toInt)
+        require(hart.vectorEngineTags(slot).isEmpty, "vector engine reused a live slot")
+        require(uop.vectorMemoryTag.isEmpty, "vector memory instruction committed twice")
+        val tag = hart.vectorReports.accept(memory = true)
+        hart.vectorEngineTags(slot) = Some(tag)
+        uop.vectorMemoryTag = Some(tag)
+        if(e.commitDirty.toBoolean && hart.vs != 3 && !hart.vsDirtyPending) {
+          uop.vectorDirty = true
+          hart.vsDirtyPending = true
+        }
+        require(v.vstartValid.toBoolean, "engine commit has no vstart update")
+        uop.vectorCsrWrites += 0x008 -> v.vstartValue.toLong
+        hart.vectorEngineCommits += 1
+      }
+    }
     // A retiring memory instruction precedes a coincident younger queue accept.
     for(hart <- harts; record <- Option(hart.vectorRecord) if hart.canDeferMemory(record.uop) && record.traceTag.isEmpty)
       record.traceTag = Some(hart.vectorReports.accept(memory = true))
@@ -1035,15 +1110,16 @@ class VexiiRiscvProbe(cpu : VexiiRiscv, kb : Option[konata.Backend], var withRvl
         val uop = hart.microOp(uopId)
         val deferred = withVectorDeferral && uop.didCommit && uop.vectorValid &&
           (if(vectorQueue) uop.vectorTag.nonEmpty else VectorTraceBuffer.queued(uop.instruction))
-        val deferredMemory = isVectorMemory(uop.instruction) && hart.canDeferMemory(uop)
+        val deferredMemory = isVectorMemory(uop.instruction) && (uop.vectorMemoryTag.nonEmpty || hart.canDeferMemory(uop))
         if(withVectorDeferral && uop.didCommit) {
           val config = (uop.instruction & 0x707F) == 0x7057
           val vectorObserver = isVectorInstruction(uop.instruction) && !config && !deferred && !deferredMemory
-          val memoryObserver = vectorDeferMemory >= 0 && VectorTraceBuffer.memoryObserver(uop.instruction, uop.csrWriteDone)
+          val memoryObserver = withVectorMemoryDeferral && VectorTraceBuffer.memoryObserver(uop.instruction, uop.csrWriteDone)
           val csrObserver = uop.csrValid && VectorTraceBuffer.csrObserver(uop.csrAddress, uop.csrWriteDone)
-          if(vectorMemoryOverlap && isVectorMemory(uop.instruction) && !deferredMemory) {
+          if(vectorScalarSources && isVectorScalarResult(uop.instruction)) hart.vectorReports.flushReadyPrefix()
+          else if(vectorMemoryOverlap && isVectorMemory(uop.instruction) && !deferredMemory) {
             hart.vectorReports.flushReadyPrefix()
-            if(vectorDeferMemory >= 0) hart.vectorReports.drain(committedOnly = true, memoryOnly = true)
+            if(withVectorMemoryDeferral) hart.vectorReports.drain(committedOnly = true, memoryOnly = true)
           } else if(vectorObserver || csrObserver) hart.vectorReports.drain(committedOnly = true)
           else if(memoryObserver) hart.vectorReports.drain(committedOnly = true, memoryOnly = true) // Only memory tags must be released here.
         }
@@ -1064,7 +1140,8 @@ class VexiiRiscvProbe(cpu : VexiiRiscv, kb : Option[konata.Backend], var withRvl
           if (uop.trap && uop.flushAt == -1) hart.lastTrapInstruction = uop.instruction
           if (uop.didCommit) {
             lastCommitAt = cycle
-            val memoryTag = if(isVectorMemory(uop.instruction)) hart.emitVector(deferredMemory) else None
+            val memoryTag = if(uop.vectorMemoryTag.nonEmpty) uop.vectorMemoryTag
+                            else if(isVectorMemory(uop.instruction)) hart.emitVector(deferredMemory) else None
             hart.commits += 1
             if (uop.loadValid) {
               hart.beforeScalar(uop.lsuAddress, uop.loadData.length)
@@ -1119,7 +1196,7 @@ class VexiiRiscvProbe(cpu : VexiiRiscv, kb : Option[konata.Backend], var withRvl
 
   def checkBroadcasts(): Unit = {
     import proxies.storeBroadcast
-    if (storeBroadcast.fire.toBoolean) {
+    if (storeBroadcast.fire.toBoolean && !vwb.exists(v => vectorEngine && v.engineTaps.storeBroadcast.toBoolean)) {
       val hartId = storeBroadcast.hartId.toInt
       val hart = harts(hartId)
       val sqId = storeBroadcast.storeId.toInt

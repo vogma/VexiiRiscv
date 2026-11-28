@@ -50,7 +50,8 @@ object VectorRange {
   def width = 3
 }
 
-case class VectorMemoryDescriptor(indexWidth : Int, split : Boolean = false, beat : Boolean = false, wordBytes : Int = 8, withCheck : Boolean = false) extends Bundle {
+case class VectorMemoryDescriptor(indexWidth : Int, split : Boolean = false, beat : Boolean = false, wordBytes : Int = 8, withCheck : Boolean = false,
+                                  withSegment : Boolean = false) extends Bundle {
   val index = UInt(indexWidth bits)
   val field = UInt(3 bits)
   val last, access = Bool()
@@ -60,6 +61,10 @@ case class VectorMemoryDescriptor(indexWidth : Int, split : Boolean = false, bea
     val enable = Bool() // a chunk of whole elements in one VRF word and one aligned LSU word
     val mask = Bits(wordBytes bits) // the chunk's active bytes in the VRF word
     val rotate = UInt(log2Up(wordBytes) bits) // VRF byte (q + rotate) mod wordBytes goes to memory lane q
+  }
+  val segment = withSegment generate new Bundle {
+    val enable = Bool() // a word of a segment load, or its closing micro-op without access
+    val word = UInt(5 bits) // memory word from the aligned base
   }
 }
 
@@ -77,6 +82,12 @@ case class VectorMemoryDescriptor(indexWidth : Int, split : Boolean = false, bea
  * trapAtE0 raises the illegal-instruction trap at E0, so a younger vector uop may follow one stage behind.
  * memoryOverlap starts a load or store behind outstanding queued arithmetic when none of them writes a register it
  * reads or writes and none still reads a register it writes; memory gets two read ports of its own.
+ * memoryDecoupled commits a unit-stride load or store with a clean range check and hands it to the memory engine;
+ * memory accesses, system instructions and synchronous vector instructions then wait at dispatch until the engine is idle.
+ * scalarCompare lets scalar loads and stores run beside the engine; one that touches a line of a pending transfer
+ * retries, and scalar memory then waits at dispatch until the engine is idle.
+ * beatGather runs vrgather.vv a destination word at a time. segmentBeats loads unmasked unit-stride segments as
+ * aligned L1 words into a buffer and writes each field's VRF words from it; a closing micro-op waits for the writes.
  */
 class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : Boolean = true, val elen : Int = 32,
                    val queueDepth : Int = 0, val beatSlides : Boolean = false, val beatCompress : Boolean = false,
@@ -84,7 +95,9 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
                    val beatMul : Boolean = false,
                    val chaining : Boolean = false,
                    val classOverlap : Boolean = false,
-                   val memoryOverlap : Boolean = false, val scalarUnfenced : Boolean = false, val memoryCheck : Boolean = false)
+                   val memoryOverlap : Boolean = false, val scalarUnfenced : Boolean = false, val memoryCheck : Boolean = false,
+                   val memoryDecoupled : Boolean = false, val scalarCompare : Boolean = false,
+                   val beatGather : Boolean = false, val segmentBeats : Boolean = false, val scalarSources : Boolean = false)
   extends FiberPlugin with InitService {
   require(elen == 32 || elen == 64)
   require(!beatCompress || beatSlides, "beat compress requires beat slides")
@@ -93,11 +106,15 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
   require(!classOverlap || beatMul && overlapIssue, "classOverlap needs beatMul and overlapIssue")
   require(!memoryOverlap || overlapIssue, "memoryOverlap needs overlapIssue")
   require(!scalarUnfenced || queueDepth > 0 && noFence, "scalarUnfenced needs the queue and noFence")
+  require(!memoryDecoupled || memoryCheck && memoryOverlap && withMemory, "memoryDecoupled needs memoryCheck and memoryOverlap")
+  require(!scalarCompare || memoryDecoupled, "scalarCompare needs memoryDecoupled")
+  require(!segmentBeats || withMemory && memoryOverlap && dlen == 128, "segmentBeats needs memory, memoryOverlap and DLEN 128")
+  require(!scalarSources || memoryOverlap && scalarUnfenced && trapAtE0, "scalarSources needs memoryOverlap, scalarUnfenced and trapAtE0")
   override def initHold(): Bool = regFile.vrf.io.initHold
 
   // Initialization must be available before the trap controller finishes building.
   val regFile = during build new Area {
-    val vrf = new VectorRegFile(VectorRegFileParam(vlen = host[VectorCsrService].vlen, dlen = dlen, readPorts = if (memoryOverlap) 5 else 3))
+    val vrf = new VectorRegFile(VectorRegFileParam(vlen = host[VectorCsrService].vlen, dlen = dlen, readPorts = if (scalarSources) 6 else if (memoryOverlap) 5 else 3))
   }
 
   val SEL = Payload(Bool())
@@ -140,6 +157,7 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
     val buildBefore = retains(elp.pipelineLock)
     awaitBuild()
     val lsuPort = withMemory generate lsu.newVectorLsuPort()
+    val enginePort = memoryDecoupled generate lsu.newVectorEnginePort()
     if (withMemory) lsuRetainer.release()
     val strideRead = withMemory generate irf.newRead(false)
     if (withMemory) rfRetainer.release()
@@ -164,7 +182,9 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
     val trapStage = if (trapAtE0) 0 else 1
     // With noFence, queued arithmetic and vset* omit the older-uop fence; scalarUnfenced also exempts scalar results
     val synchronous = Set[MicroOp](Rvv.all("vmv.x.s"), Rvv.all("vcpop.m"), Rvv.all("vfirst.m"))
+    val addedOps = scala.collection.mutable.LinkedHashSet[MicroOp]()
     def add(op : MicroOp, decodings : (Payload[_ <: BaseType], Any)*) : UopLayerSpec = {
+      addedOps += op
       val spec = layer.add(op)
       spec.addDecoding(SEL -> True)
       spec.addDecoding(decodings)
@@ -364,6 +384,26 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
     val age = elp.getExecuteAge(trapStage)
     val flushPort = sp.newFlushPort(age, laneAgeWidth = Execute.LANE_AGE_WIDTH, withUopId = true)
     val trapPort = ts.newTrap(age, Execute.LANE_AGE_WIDTH)
+
+    // While the engine is busy, memory, system and synchronous vector instructions wait at dispatch. Vector arithmetic
+    // dispatches only while the queue has room for it, so no E0 freeze can wait on the engine.
+    val engineHolds = memoryDecoupled generate new Area {
+      val busy, credit, scalarWait = Bool()
+      val HELD, QUEUED, SCALAR = Payload(Bool())
+      val vectorMemory = memoryOps.map(_._1).toSet
+      val system = Set[MicroOp](Rvi.CSRRW, Rvi.CSRRS, Rvi.CSRRC, Rvi.CSRRWI, Rvi.CSRRSI, Rvi.CSRRCI, Rvi.ECALL, Rvi.EBREAK,
+        Rvi.MRET, Rvi.SRET, Rvi.URET, Rvi.WFI, Rvi.FENCE_I, Rvi.SFENCE_VMA) ++ synchronous
+      val queuedOps = addedOps.toSet -- Set[MicroOp](Rvv.VSETVLI, Rvv.VSETIVLI, Rvv.VSETVL)
+      // The LSU shares its layer with the ALU and branches; only the ops it selects are scalar memory
+      def decoded(op : MicroOp, key : Payload[Bool]) = lsu.layer.uops.get(op).exists(_.decodings.get(key).exists(_.value == 1))
+      def scalarMemory(op : MicroOp) = !vectorMemory(op) && decoded(op, vexiiriscv.execute.lsu.AguPlugin.SEL)
+      // Plain loads and stores, compared against pending transfers at the LSU; atomics, fences and cache operations still wait
+      def plain(op : MicroOp) = { import vexiiriscv.execute.lsu.AguPlugin._
+        scalarCompare && scalarMemory(op) && (decoded(op, LOAD) || decoded(op, STORE)) && !decoded(op, ATOMIC) && !decoded(op, CLEAN) && !decoded(op, INVALIDATE) }
+      dp.holdDispatchOf(HELD, op => system(op) || scalarMemory(op) && !plain(op), busy)
+      if (scalarCompare) dp.holdDispatchOf(SCALAR, op => plain(op), scalarWait)
+      dp.holdDispatchOf(QUEUED, op => queuedOps(op), !credit)
+    }
     ioRetainer.release()
 
     val vlen = vcs.vlen
@@ -371,7 +411,7 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
     val vrf = regFile.vrf
     val arithmetic = new VectorArithmetic(vrf.p, XLEN, elen, beatSlides, beatCompress, overlapIssue, beatMul = beatMul, chaining = chaining,
       classOverlap = classOverlap, readsDrained = memoryOverlap)
-    val element = new VectorElementUnit(vrf.p, XLEN, elen, beatSlides, beatCompress, beatMul)
+    val element = new VectorElementUnit(vrf.p, XLEN, elen, beatSlides, beatCompress, beatMul, beatGather)
     vrf.io.write := arithmetic.io.write
     when(element.io.busy) { vrf.io.write := element.io.write }
     arithmetic.io.v0 := vrf.io.v0
@@ -381,6 +421,13 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
       element.io.reads(i).rsp := vrf.io.reads(i).rsp
     }
     assert(!(arithmetic.io.busy && element.io.busy), "both vector units busy")
+    // vcpop.m, vfirst.m and vmv.x.s beside the units, on port 5
+    val scalarRead = scalarSources generate new VectorScalarRead(vrf.p, XLEN, elen)
+    if (scalarSources) {
+      scalarRead.io.v0 := vrf.io.v0
+      vrf.io.reads(5).cmd := scalarRead.io.read.cmd
+      scalarRead.io.read.rsp := vrf.io.reads(5).rsp
+    }
     val indexRead = Flow(UInt(vrf.p.addressWidth bits))
     if (!withMemory) indexRead.setIdle()
     if (!memoryOverlap) {
@@ -411,7 +458,7 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
     // A load writes the VRF this cycle
     val loadWrite = memoryOverlap generate Bool()
     if (memoryOverlap && !withMemory) loadWrite := False
-    for (port <- vrf.io.reads.drop(if (memoryOverlap) 5 else 3)) {
+    for (port <- vrf.io.reads.drop(if (scalarSources) 6 else if (memoryOverlap) 5 else 3)) {
       port.cmd.valid := False
       port.cmd.payload.assignDontCare()
     }
@@ -469,8 +516,9 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
       ((vreg.resize(vrf.p.addressWidth) << vrf.p.beatWidth) + (offset >> log2Up(vrf.p.beatBytes)).resized).resize(vrf.p.addressWidth)
     val split = withMemory && lsu.vectorSplit
     val beats = withMemory && lsu.vectorBeat
-    val DESCRIPTOR = Payload(VectorMemoryDescriptor(vcs.vstartWidth, split, beats, dlen / 8, memoryCheck))
+    val DESCRIPTOR = Payload(VectorMemoryDescriptor(vcs.vstartWidth, split, beats, dlen / 8, memoryCheck, segmentBeats))
     val lsuBytes = (if (withMemory) lsu.vectorWordWidth else LSLEN.get) / 8 // a beat moves one L1 word
+    require(!segmentBeats || beats && lsuBytes == 16, "segmentBeats needs beats of 16-byte L1 words")
     // Unit-stride forms without segments; whole-register and mask transfers count their nf as registers
     def unitStride(uop : Bits) : Bool = uop(27 downto 26) === 0 && (whole(uop) || maskMemory(uop) ||
       (uop(Const.rs2Range) === 0 || faultOnlyFirst(uop)) && uop(31 downto 29) === 0)
@@ -625,7 +673,8 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
 
       val decoupled = queueDepth > 0
       val queue = decoupled generate new Area {
-        val q = new VectorQueue(vrf.p, XLEN, queueDepth, beatSlides, beatCompress, overlapIssue, beatMul, chaining, classOverlap, memoryOverlap)
+        val q = new VectorQueue(vrf.p, XLEN, queueDepth, beatSlides, beatCompress, overlapIssue, beatMul, chaining, classOverlap, memoryOverlap,
+          if (memoryDecoupled) 4 else 0)
         val pp = host[PrivilegedPlugin]
         val forceSync = if (pp.p.withDebug) pp.logic.harts(0).debugMode || pp.logic.harts(0).debug.dcsr.step else False
         // Everything without a scalar result; in debug mode or while stepping, everything runs synchronously
@@ -675,7 +724,16 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
           arithmetic.io.tag := q.head.tag
         }
         // A unit takes the queue head on a pop, or a synchronizing command from E0 once nothing is outstanding
-        val syncGo = q.idle && !queued
+        // With scalarSources a scalar result starts once nothing outstanding writes vs2 or its mask
+        val sources = scalarSources generate new Area {
+          val memoryQuiet = Bool()
+          val take = (ARITH && SHAPE === VectorShape.SCALAR_READ ||
+            ELEMENT && (ELEMENT_OP === VectorElementOp.CPOP || ELEMENT_OP === VectorElementOp.FIRST)) && !forceSync
+          val regs = UIntToOh(vs2, 32) | ((ELEMENT && !vm) ? B(1, 32 bits) | B(0, 32 bits))
+          val engineClear = if (memoryDecoupled) !(0 until q.engineSlots).map(k => q.engine.live(k) && (q.engine.writes(k) & regs).orR).orR else True
+          val clear = !(regs & q.memory.pendingWrites).orR && engineClear && memoryQuiet
+        }
+        val syncGo = q.idle && !queued && (if (scalarSources) !sources.take else True)
         arithmetic.io.cmd.valid := q.pop && !q.head.element || e0Arith.valid && syncGo
         arithmetic.io.cmd.payload := q.pop ? q.head.arith | e0Arith.payload
         element.io.cmd.valid := q.pop && q.head.element || e0Element.valid && syncGo
@@ -741,8 +799,21 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
         when(sel && legality.illegal) { illegalHeld := True }
         when(isReady) { illegalHeld := False }
         assert(!(sel && illegalHeld && !legality.illegal), "vector legality changed while the uop was held in E0")
-        def unitStarts = if (decoupled) (armCmd.valid || elemCmd.valid) && queue.syncGo else arithmetic.io.cmd.valid || element.io.cmd.valid
-        def unitDone = if (decoupled) (arithmetic.io.done || element.io.done) && !queue.q.running else arithmetic.io.done || element.io.done
+        val readerStart = scalarSources generate (sel && queue.sources.take && !legality.illegal && !started && queue.sources.clear)
+        def unitStarts = if (scalarSources) (armCmd.valid || elemCmd.valid) && queue.syncGo || readerStart
+          else if (decoupled) (armCmd.valid || elemCmd.valid) && queue.syncGo else arithmetic.io.cmd.valid || element.io.cmd.valid
+        def unitDone = if (scalarSources) queue.sources.take ? scalarRead.io.done | (arithmetic.io.done || element.io.done) && !queue.q.running
+          else if (decoupled) (arithmetic.io.done || element.io.done) && !queue.q.running else arithmetic.io.done || element.io.done
+        if (scalarSources) {
+          scalarRead.io.cmd.valid := readerStart
+          scalarRead.io.cmd.op := ARITH ? U(VectorScalarReadOp.MOVE, 2 bits) | ((ELEMENT_OP === VectorElementOp.CPOP) ?
+            U(VectorScalarReadOp.CPOP, 2 bits) | U(VectorScalarReadOp.FIRST, 2 bits))
+          scalarRead.io.cmd.vs2 := vs2
+          scalarRead.io.cmd.vl := vcs.vl.resized
+          scalarRead.io.cmd.sew := vtype.vsew.resized
+          scalarRead.io.cmd.unmasked := vm
+          when(queue.sources.take) { RESULT := scalarRead.io.result }
+        }
         when(unitStarts) { started := True }
         when(unitDone) { completed := True }
         when(fire && unit) {
@@ -788,6 +859,10 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
 
 
     if (!trapAtE0) illegalTrap.trap.setCompositeName(e1, "trap")
+
+    // Committed unit-stride transfers, moved after their range check
+    val engine = memoryDecoupled generate new VectorMemoryEngine(vrf.p, vlen, XLEN.get, Global.PC_WIDTH.get, Global.PHYSICAL_WIDTH.get,
+      lsu.vectorWordWidth / 8, 1 << e0.queue.q.tagWidth, lsu.vectorStoreBufferPtrWidth, enginePort, scalarCompare = scalarCompare)
 
     // One LSU micro-op per field of each active element; the descriptor travels with it from the dispatch insert node.
     val memory = withMemory generate new Area {
@@ -952,7 +1027,105 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
         walker.io.table := table
       }
 
-      val descriptor = VectorMemoryDescriptor(vcs.vstartWidth, split, beats, dlen / 8, memoryCheck)
+      // Unmasked unit-stride segment loads from vstart 0: one micro-op per aligned 16-byte word of the footprint
+      // [rs1, rs1 + vl * nf * EEW), at most 17 words, into a buffer; then a micro-op without access closes the
+      // instruction once every field word is written. A failing word sends the instruction element-wise.
+      val segment = segmentBeats generate new Area {
+        val uop = seq.uop
+        val nf = uop(31 downto 29).asUInt
+        val eligible = uop(27 downto 26) === 0 && uop(Const.rs2Range) === 0 && nf =/= 0 && !uop(5) && uop(25) &&
+          vcs.vstart === 0 && vcs.vl =/= 0 && !beat.elementwise && !beat.armed && footprint.ok // legal groups span at most 17 words
+        when(eligible) { strideRead.address := uop(Const.rs1Range).asUInt.resized }
+        val candidate = RegNextWhen(eligible, walker.io.start) init(False)
+        when(candidate && !beat.ready) { seq.ready := !dataFirst }
+        val on = RegInit(False)
+        val fields = Reg(UInt(4 bits)) // nf + 1
+        val size = Reg(UInt(2 bits))
+        val offset = Reg(UInt(4 bits))
+        val total = Reg(UInt(10 bits)) // footprint bytes
+        val words = Reg(UInt(5 bits))
+        val groups = Reg(UInt(5 bits)) // VRF words per field
+        val vl = Reg(UInt(vlWidth bits))
+        val vd = Reg(UInt(5 bits))
+        val stride = Reg(UInt(2 bits)) // log2 max(EMUL, 1)
+        val word = Reg(UInt(5 bits))
+        val uopId = Reg(Decode.UOP_ID())
+        when(walker.io.start) { word := 0 }
+        when(sampled) {
+          val o = strideRead.data(3 downto 0).asUInt
+          val eew = sizeOf(uop)
+          val bytes = (((vcs.vl.resize(10) * (nf.resize(4) + 1)).resize(10)) << eew).resize(10)
+          on := candidate
+          fields := nf.resize(4) + 1
+          size := eew
+          offset := o
+          total := bytes
+          words := (((o.resize(10) + bytes - 1) >> 4) + 1).resized
+          groups := ((vcs.vl.resize(10) + ((U(16, 10 bits) >> eew) - 1)) >> (U(4, 3 bits) - eew.resize(3))).resized
+          vl := vcs.vl
+          vd := uop(Const.rdRange).asUInt
+          val log2 = dataLog2Of(uop)
+          stride := (log2 <= S(0)) ? U(0, 2 bits) | log2.asUInt.resize(2)
+        }
+        val data = on && word < words
+        when(on && seq.fire) { word := word + 1 }
+        val buffer = Vec.fill(17)(Reg(Bits(128 bits)))
+        val filled = Reg(UInt(5 bits)) // words received, in order
+        when(walker.io.start) { filled := 0 }
+
+        // Field writer: VRF word `group` of field `field` takes byte j from stream byte
+        // offset + 16 * nf * group + nf * EEW * (j / EEW) + field * EEW + j mod EEW
+        val writer = new Area {
+          val field = Reg(UInt(3 bits))
+          val group = Reg(UInt(5 bits))
+          val base = Reg(UInt(10 bits)) // offset + 16 * nf * group
+          val sel = Vec.fill(16)(Reg(UInt(9 bits)))
+          val groupBytes = (fields << 4).resize(10)
+          def lane(j : Int) : UInt = ((((U(j, 5 bits) >> size).resize(10) * fields).resize(10) << size).resize(10) |
+            (U(j, 10 bits) & ((U(1, 10 bits) << size).resize(10) - 1))).resized
+          val end = ((base + groupBytes) < (offset.resize(10) + total)) ? (base + groupBytes) | (offset.resize(10) + total)
+          val ready = (filled.resize(10) << 4) >= end
+          val pending = on && group < groups
+          val dValid = RegInit(False)
+          val dAddress = Reg(UInt(vrf.p.addressWidth bits))
+          val dData = Reg(Bits(128 bits))
+          val dMask = Reg(Bits(16 bits))
+          val free = Bool()
+          val drain = dValid && free
+          val fire = pending && ready && (!dValid || drain)
+          val bytes = Vec(buffer.flatMap(_.subdivideIn(8 bits)))
+          when(drain) { dValid := False }
+          when(fire) {
+            dValid := True
+            dData := Cat((0 until 16).map(j => bytes(sel(j))))
+            val first = (group.resize(10) << (U(4, 3 bits) - size.resize(3))).resize(10)
+            dMask := Cat((0 until 16).map(j => (first + (U(j, 10 bits) >> size)) < vl.resize(10)))
+            val reg = (vd.resize(6) + (field.resize(6) << stride)).resize(5)
+            dAddress := ((reg.resize(vrf.p.addressWidth) << vrf.p.beatWidth) + group.resize(vrf.p.addressWidth)).resized
+            when(field === fields - 1) {
+              field := 0
+              group := group + 1
+              base := base + groupBytes
+              for (j <- 0 until 16) sel(j) := (base + groupBytes + lane(j)).resized
+            } otherwise {
+              field := field + 1
+              for (j <- 0 until 16) sel(j) := sel(j) + (U(1, 9 bits) << size).resized
+            }
+          }
+          when(sampled) {
+            field := 0
+            group := 0
+            base := strideRead.data(3 downto 0).asUInt.resized
+          }
+          // Lanes need fields and size: start them a cycle after the sample, before the first word can arrive
+          val init = RegNext(sampled) init(False)
+          when(init) { for (j <- 0 until 16) sel(j) := (offset.resize(10) + lane(j)).resized }
+          when(walker.io.start) { dValid := False }
+          val busy = pending || dValid
+        }
+      }
+
+      val descriptor = VectorMemoryDescriptor(vcs.vstartWidth, split, beats, dlen / 8, memoryCheck, segmentBeats)
       if (split) descriptor.half := walker.io.half
       descriptor.index := walker.io.index
       descriptor.field := walker.io.field
@@ -973,17 +1146,37 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
         val q0 = (stride(log2Up(lsuBytes) - 1 downto 0).asUInt + p0).resize(log2Up(lsuBytes))
         descriptor.beats.rotate := p0 - q0.resize(log2Up(dlen / 8))
       }
+      if (segmentBeats) {
+        val sg = segment
+        descriptor.segment.enable := sg.on
+        descriptor.segment.word := sg.word
+        when(sg.on) {
+          val lo = (sg.word === 0) ? sg.offset | U(0, 4 bits)
+          val hi = (sg.word === sg.words - 1) ? (sg.offset.resize(10) + sg.total - 1).resize(4) | U(15, 4 bits)
+          descriptor.index := 0
+          descriptor.field := 0
+          descriptor.access := sg.data
+          descriptor.last := !sg.data
+          seq.last := !sg.data
+          descriptor.beats.enable := sg.data
+          descriptor.beats.mask := Cat((0 until 16).map(k => U(k, 4 bits) >= lo && U(k, 4 bits) <= hi))
+          descriptor.beats.rotate := 0
+        }
+      }
       if (memoryCheck) {
         descriptor.check.enable := check.sending
         descriptor.check.verified := check.passed
         when(check.sending) {
-          seq.ready := !check.statePending
-          seq.last := False
+          // The decoupled check is the whole instruction: it commits and leaves the transfer to the engine
+          if (memoryDecoupled) seq.ready := !check.statePending && !engine.slots.full else seq.ready := !check.statePending
+          seq.last := Bool(memoryDecoupled)
           descriptor.access := True
-          descriptor.last := False
+          descriptor.last := Bool(memoryDecoupled)
           if (beats) descriptor.beats.enable := False
         }
         when(check.issued && !check.passed) { seq.ready := False }
+        // Other vector memory instructions start once the engine is idle
+        if (memoryDecoupled) when(seq.first && !check.sending && engineHolds.busy) { seq.ready := False }
       }
       elp.ctrl(0).up(DESCRIPTOR) := descriptor
 
@@ -1043,6 +1236,9 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
             port.cmd.size := U(log2Up(lsuBytes), widthOf(port.cmd.size) bits)
             port.cmd.storeData := word.rotateRight(d.beats.rotate << 3).resize(lsuBytes * 8)
           }
+        }
+        if (segmentBeats) when(d.segment.enable && d.beats.enable) {
+          port.cmd.address := ((up(elp(IntRegFile, RS1)).asUInt & ~U(15, XLEN bits)) + (d.segment.word.resize(XLEN) << 4)).resized
         }
         port.cmd.access := d.access && !illegal // an illegal micro-op only carries its trap
         if (memoryCheck) {
@@ -1105,11 +1301,35 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
           write.mask := d.beats.mask
         }
 
+        // Segment words go to the buffer; the closing micro-op holds here until every field word is written
+        val segmentWords = segmentBeats generate new Area {
+          val sg = segment
+          val word = rsp.valid && rsp.access && rsp.load && !rsp.trap.valid && d.segment.enable
+          when(d.segment.enable) { write.valid := False }
+          when(word) {
+            sg.buffer(d.segment.word) := rsp.raw
+            sg.filled := d.segment.word + 1
+            sg.uopId := rsp.uopId
+          }
+          // A failed word retries the instruction: drop the fields not yet written
+          when(rsp.valid && rsp.trap.valid && d.segment.enable) { sg.on := False; sg.writer.dValid := False }
+          when(rsp.valid && rsp.last && d.segment.enable && !rsp.trap.valid) { sg.on := False }
+          val closing = isValid && MEM && d.segment.enable && !d.access
+          elp.freezeWhen(closing && legal && sg.writer.busy)
+          sg.writer.free := !(arithmetic.io.write.valid || element.io.write.valid)
+          when(sg.writer.drain) {
+            write.valid := True
+            write.address := sg.writer.dAddress
+            write.data := sg.writer.dData
+            write.mask := sg.writer.dMask
+          }
+        }
+
         // Any element trap restarts at that element (norm:vector_ls_vstart); the last one completes the instruction
         if (memoryCheck) when(rsp.valid && legal && rsp.check.enable) {
-          check.passed := !rsp.trap.valid
+          if (memoryDecoupled) check.issued := False else check.passed := !rsp.trap.valid // a decoupled check ends its instruction
           when(rsp.check.slow) { check.slow := True }
-          assert(!vcs.vstartWrite.valid && !vcs.configWrite.valid, "vector range check changed vector state")
+          assert(!vcs.configWrite.valid && (!vcs.vstartWrite.valid || Bool(memoryDecoupled) && !rsp.trap.valid), "vector range check changed vector state")
           assert(!apply(lsu.logic.l1.SEL) && !apply(lsu.logic.onPma.IO), "vector range check accessed memory")
           if (lsu.logic.withStoreBuffer) assert(!lsu.logic.storeBuffer.push.valid, "vector range check pushed a store")
           assert(!rsp.trap.valid || !rsp.trap.exception && rsp.trap.code === TrapReason.REDO, "vector range check raised a non-REDO trap")
@@ -1149,6 +1369,43 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
             }
           }
         }
+        // A clean decoupled check commits the instruction and records its transfer
+        val commit = memoryDecoupled generate new Area {
+          val uop = Decode.UOP
+          val c = engine.commit
+          val bw = widthOf(c.startByte)
+          val eew = sizeOf(uop)
+          val nf = uop(31 downto 29).asUInt
+          val span = UInt(5 bits)
+          span := groupSize(dataLog2Of(uop).resize(4)).resized
+          when(whole(uop)) { span := nf.resize(5) + 1 }
+          when(maskMemory(uop)) { span := 1 }
+          val group = ((((U(1, 33 bits) << span) - 1).resize(32)) << uop(Const.rdRange).asUInt).resize(32).asBits
+          c.valid := rsp.valid && legal && rsp.check.enable && !rsp.trap.valid
+          c.store := uop(5)
+          c.size := eew
+          c.masked := !uop(25)
+          c.vd := uop(Const.rdRange).asUInt
+          c.startByte := (check.sampledStart.resize(bw + 3) << eew).resized
+          c.endByte := (check.sampledVl.resize(bw + 3) << eew).resized
+          when(maskMemory(uop)) { c.endByte := ((check.sampledVl.resize(bw + 3) + 7) >> 3).resized }
+          when(whole(uop)) { c.endByte := ((nf.resize(bw + 3) + 1) << log2Up(vlen / 8)).resized }
+          c.virtual := lsu.logic.onCtrl(lsu.logic.vector.ELEMENT).address
+          c.pc := apply(Global.PC)
+          c.page0 := (rsp.check.physical >> 12).resized
+          c.page1 := (rsp.check.lastPhysical >> 12).resized
+          c.writes := uop(5) ? B(0, 32 bits) | group
+          c.reads := (uop(5) ? group | B(0, 32 bits)) | (uop(25) ? B(0, 32 bits) | B(1, 32 bits))
+          c.snapshot := e0.queue.q.tags.live & ~e0.queue.q.tags.completed
+          c.storeBuffer := (enginePort.storeBuffer.occupancy + U(enginePort.storeBuffer.push).resized - U(enginePort.storeBuffer.free).resized).resized
+          when(c.valid) {
+            vcs.vstartWrite.valid := True
+            vcs.vstartWrite.payload := 0
+            vcs.setDirty := True
+            check.slow := False
+          }
+          val slowRefill = rsp.valid && legal && rsp.check.enable && rsp.trap.valid && rsp.check.refill // TLB-miss slow passes
+        }
         if (memoryCheck) when(rsp.valid && legal && d.check.verified && !rsp.check.enable) {
           assert(!rsp.trap.valid || !rsp.trap.exception && rsp.trap.code === TrapReason.REDO, "checked vector transfer raised a non-REDO trap")
           if (beats) assert(!rsp.fallback, "checked vector transfer failed its range proof")
@@ -1165,6 +1422,49 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
           loadWrite := write.valid
         }
       }
+    }
+    // Engine inputs: queue tags, VRF ports (store reads, load writes in free cycles), dispatch holds and counters
+    val engineLink = memoryDecoupled generate new Area {
+      val q = e0.queue.q
+      engine.tags.live := q.tags.live
+      engine.tags.completed := q.tags.completed
+      engine.tags.writes := q.tags.writes
+      engine.tags.reads := q.tags.reads
+      engine.v0 := vrf.io.v0
+      engine.lsuHeld := lsu.logic.onAddress0.engine.req.held
+      engine.reads(0).rsp := vrf.io.reads(storePort).rsp
+      engine.reads(1).rsp := vrf.io.reads(indexPort).rsp
+      // The slow path waits for an idle engine, so the engine owns both memory read ports while busy
+      when(engine.slots.busy) {
+        vrf.io.reads(storePort).cmd := engine.reads(0).cmd
+        vrf.io.reads(indexPort).cmd := engine.reads(1).cmd
+      }
+      val unitWrite = arithmetic.io.write.valid || element.io.write.valid
+      engine.writeFree := !unitWrite && !memory.complete.write.valid
+      when(engine.write.valid) { vrf.io.write := engine.write }
+      loadWrite.allowOverride := memory.complete.write.valid || engine.write.valid
+
+      q.engine.live := engine.live
+      q.engine.done := engine.completion.done
+      q.engine.writes := engine.writes
+      q.engine.reads := engine.readsHeld
+      q.push.engine := engine.live & ~engine.completion.done
+
+      // Stages after the insert node; the insert node itself is the oldest candidate, seen through the sequencer port
+      val checking = (1 to elp.executeAt + lsu.timingParameter.ctrlAt).map(i =>
+        elp.ctrl(i).isValid && elp.ctrl(i)(dp.SEQUENCED) && elp.ctrl(i)(DESCRIPTOR).check.enable).orR
+      engineHolds.busy := engine.slots.busy || checking || memory.seq.valid && memory.check.sending
+      engineHolds.scalarWait := engine.scalar.waiting
+      val inFlight = CountOne((1 to elp.executeAt).map(i => elp.ctrl(i).isValid && elp.ctrl(i)(engineHolds.QUEUED)))
+      engineHolds.credit := (q.count.resize(4) + q.executing.resize(4) + inFlight.resize(4)) < q.capacity && (q.count.resize(4) + inFlight.resize(4)) < q.depth
+      assert(!(e0.sel && e0.queue.queued && q.full), "queued vector instruction found a full queue at E0")
+      when(engine.slots.busy) { host[TrapPlugin].api.harts(0).holdPrivChange := True }
+
+      // Simulation counters: TLB-miss slow passes, cycles a load word waits for the VRF write port
+      val slowRefills = Reg(UInt(32 bits)) init(0) simPublic()
+      val writeStalls = Reg(UInt(32 bits)) init(0) simPublic()
+      when(memory.complete.commit.slowRefill) { slowRefills := slowRefills + 1 }
+      when(engine.loads.count =/= 0 && !engine.writeFree) { writeStalls := writeStalls + 1 }
     }
     buildBefore.release()
 
@@ -1331,7 +1631,8 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
       val uopId = CombInit(e0(Decode.UOP_ID)).simPublic()
       val memoryIssue = CombInit(e0.fire && e0(MEM) && (if (memoryCheck && withMemory) !e0(DESCRIPTOR).check.enable else True)).simPublic()
       val memoryComplete = (if (withMemory) CombInit(memory.port.rsp.valid) else False).simPublic()
-      val memoryUopId = (if (withMemory) CombInit(memory.port.rsp.uopId) else U(0, Decode.UOP_ID_WIDTH bits)).simPublic()
+      val memoryUopId = (if (segmentBeats) CombInit(memory.segment.writer.drain ? memory.segment.uopId | memory.port.rsp.uopId)
+        else if (withMemory) CombInit(memory.port.rsp.uopId) else U(0, Decode.UOP_ID_WIDTH bits)).simPublic()
       // The VRF write of this cycle is a load's; with memoryOverlap a unit may write beside a memory response
       val memoryWrite = memoryOverlap generate CombInit(if (withMemory) loadWrite else False).simPublic()
       val configValid = CombInit(vcs.configWrite.valid).simPublic()
@@ -1362,6 +1663,25 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
       val queueComplete = e0.decoupled generate CombInit(e0.queue.q.complete).simPublic()
       val queueIdle = e0.decoupled generate CombInit(e0.queue.q.idle).simPublic()
       val queueEvents = e0.decoupled generate CombInit(queueChecks.events).simPublic()
+      // Memory engine: commits by slot, completed accesses with their data, load words and finished transfers
+      val engineTaps = memoryDecoupled generate new Area {
+        val commit = CombInit(engine.commit.valid).simPublic()
+        val commitSlot = CombInit(engine.slots.pushPtr).simPublic()
+        val commitDirty = CombInit(vcs.setDirty).simPublic()
+        val storeBroadcast = CombInit(lsu.logic.onWb.storeBroadcast && lsu.logic.onWb(lsu.logic.vengine.FROM_ENGINE)).simPublic()
+        val access = CombInit(engine.result.consumed).simPublic()
+        val accessSlot = CombInit(engine.replay.rsp.slot).simPublic()
+        val accessStore = CombInit(engine.replay.rsp.store).simPublic()
+        val accessAddress = CombInit(engine.replay.rsp.address).simPublic()
+        val accessMask = CombInit(engine.replay.rsp.mask).simPublic()
+        val accessData = CombInit(engine.replay.rsp.store ? engine.replay.data(engine.replay.at(engine.replay.head)) | enginePort.rsp.data).simPublic()
+        val write = CombInit(engine.write.valid).simPublic()
+        val writeSlot = CombInit(engine.loads.buffer(engine.loads.rdPtr).slot).simPublic()
+        val done = CombInit(engine.completion.finished).simPublic()
+        val doneSlot = CombInit(engine.completion.k).simPublic()
+        val busy = CombInit(engine.slots.busy).simPublic()
+        val error = CombInit(engine.result.error).simPublic()
+      }
 
       val trap = host[TrapPlugin].logic.harts(0).trap
       val trapEpc = CombInit(trap.pending.pc).simPublic()
@@ -1373,7 +1693,9 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
       val stages = (0 to lsu.timingParameter.ctrlAt).map(i => elp.execute(i).isValid && elp.execute(i)(MEM)).orR
       val memoryBusy = memory.seq.valid && !memory.seq.first || stages
       assert(!(e0.sequencer.unitStarts && memoryBusy), "synchronous vector unit started while vector memory runs")
+      if (scalarSources) e0.queue.sources.memoryQuiet := !memoryBusy
     }
+    if (scalarSources && !withMemory) e0.queue.sources.memoryQuiet := True
 
   }
 

@@ -755,6 +755,22 @@ class TestOptions {
         if(v.checkIssue.toBoolean) event("check_issue")
         if(v.checkWait.toBoolean) event("check_wait")
         if(v.checkResponse.toBoolean) event("check_response", value = BigInt(v.checkRedo.toBoolean.toInt | (v.checkSlow.toBoolean.toInt << 1)))
+        if(v.engineCommit.toBoolean) event("engine_commit", v.engineCommitSlot.toInt, v.engineCount.toInt)
+        if(v.engineFull.toBoolean) event("engine_full")
+        if(v.engineRequest.toBoolean && !v.engineFire.toBoolean) event("engine_lost", value = BigInt(v.engineHeld.toBoolean.toInt))
+        if(v.engineFire.toBoolean) event("engine_issue")
+        // value bits: 0 store, 1 consumed, 2 store-buffer hit, 3 ok
+        if(v.engineResult.toBoolean) event("engine_result", value = v.engineResultBits.toBigInt)
+        if(v.engineStale.toBoolean) event("engine_stale")
+        if(v.engineWrite.toBoolean) event("engine_write")
+        if(v.engineWriteWait.toBoolean) event("engine_write_wait")
+        if(v.engineDone.toBoolean) event("engine_done", v.engineDoneSlot.toInt)
+        // value bits: 0 register conflict, 1 older store-buffer entries
+        if(v.engineFormWait.toBoolean) event("engine_form_wait", value = v.engineFormBits.toBigInt)
+        if(v.engineFormStall.toBoolean) event("engine_form_stall")
+        if(v.engineHold.toBoolean) event("engine_hold")
+        if(v.engineCredit.toBoolean) event("engine_credit")
+        for (id <- 0 until 2) if (v.dispatchWait(id).toBoolean) event("dispatch_wait", id, v.dispatchBits(id).toBigInt)
       }
       onSimEnd { out.close() }
     }

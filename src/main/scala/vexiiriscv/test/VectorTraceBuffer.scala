@@ -8,7 +8,7 @@ import scala.util.Random
 /** Keeps tagged effects behind their owning commit and reports completions in order. */
 class VectorTraceBuffer(hartId: Int, backends: () => Seq[TraceBackend], maxDelay: Int, seed: Long,
                         fault: String = "", memoryDelay: Int = 0, firstMemoryHold: Int = 0,
-                        initialTag: Long = 0L) {
+                        initialTag: Long = 0L, memoryPastArithmetic: Boolean = false) {
   require(Seq(maxDelay, memoryDelay, firstMemoryHold).forall(v => v >= 0 && v < Int.MaxValue))
   require(initialTag >= 0 && initialTag <= 0xffffffffL)
   require(VectorTraceBuffer.faults.contains(fault))
@@ -135,7 +135,7 @@ class VectorTraceBuffer(hartId: Int, backends: () => Seq[TraceBackend], maxDelay
   def committedDone: Boolean = pending.values.forall(e => !e.committed || e.done)
   private def emit(entry: Entry): Unit = {
     val tag = entry.tag
-    require(ready(entry), s"vector trace tag $tag has not committed and completed")
+    require(ready(entry), s"vector trace tag $tag has not committed and completed (${if(entry.memory) "memory" else "arithmetic"}, committed=${entry.committed}, done=${entry.done})")
     for((access, effect) <- entry.effects) {
       if(access && fault == "mem-missing" && !faultUsed) faultUsed = true
       else backends().foreach(effect)
@@ -164,6 +164,11 @@ class VectorTraceBuffer(hartId: Int, backends: () => Seq[TraceBackend], maxDelay
     emit(pending.head._2)
   }
   private def headReady: Boolean = pending.headOption.exists { case (_, e) => ready(e) }
+  // A completed memory tag may leave past older running arithmetic; the checker requires disjoint destinations.
+  private def emitMemory(): Unit = {
+    val next = pending.values.dropWhile(e => !e.memory && e.committed && !e.done).headOption
+    if(memoryPastArithmetic && !headReady && next.exists(e => e.memory && ready(e))) emit(next.get) else emitHead()
+  }
 
   def tick(cycle: Long): Unit = {
     while(!holdAfterLateFault && headReady && pending.head._2.due <= cycle) emitHead()
@@ -184,7 +189,7 @@ class VectorTraceBuffer(hartId: Int, backends: () => Seq[TraceBackend], maxDelay
         holdAfterLateFault = true
         pending.remove(entry.tag) // Leave the checker tag live across the observer.
         return
-      } else emitHead()
+      } else if(memoryOnly) emitMemory() else emitHead()
     }
   }
 
@@ -192,13 +197,7 @@ class VectorTraceBuffer(hartId: Int, backends: () => Seq[TraceBackend], maxDelay
     if(holdAfterLateFault) return
     val overlap = pending.values.filter(e => e.memory && (0 until length).exists(i => e.footprint(address + i))).lastOption
     if(overlap.nonEmpty && fault == "mem-scalar") faultUsed = true
-    else overlap.foreach { last =>
-      var done = false
-      while(!done) {
-        done = pending.head._1 == last.tag
-        emitHead()
-      }
-    }
+    else overlap.foreach { last => while(pending.contains(last.tag)) emitMemory() }
   }
 
   def stats: String = s"accepted=$accepted completed=$completed cancelled=$cancelled maxLive=$maxLive earlyWrites=$writesBeforeCommit earlyCompletions=$completionsBeforeCommit"

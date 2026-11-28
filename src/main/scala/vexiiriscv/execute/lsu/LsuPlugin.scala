@@ -80,7 +80,7 @@ class LsuPlugin(var layer : LaneLayer,
                 var withLlcFlush : Boolean = false,
                 var storeRs2At : Int = 0, //Note that currently, it only apply for integer store (not float store)
                 var storeBufferSlots : Int = 0,
-                var storeBufferOps : Int = 0, val withVector : Boolean = false, val vectorElen : Int = 32, val vectorBeat : Boolean = false, val vectorProbe : Boolean = false, override val vectorCheck : Boolean = false) extends FiberPlugin with DBusAccessService with LsuCachelessBusProvider with LsuService with CmoService with VectorLsuService{
+                var storeBufferOps : Int = 0, val withVector : Boolean = false, val vectorElen : Int = 32, val vectorBeat : Boolean = false, val vectorProbe : Boolean = false, override val vectorCheck : Boolean = false, override val vectorEngine : Boolean = false) extends FiberPlugin with DBusAccessService with LsuCachelessBusProvider with LsuService with CmoService with VectorLsuService{
   import timingParameter._
 
   if(withLlcFlush) assert(withCbm)
@@ -93,7 +93,7 @@ class LsuPlugin(var layer : LaneLayer,
   override def withSoftwarePrefetch: Boolean = softwarePrefetch
   override def getLsuCachelessBus(): LsuCachelessBus = logic.bus
   override def lsuCommitProbe: Flow[LsuCommitProbe] = logic.commitProbe
-  override def getBlockSize: Int = LsuL1.LINE_BYTES.get; override def vectorWordWidth: Int = LsuL1.CPU_DATA_WIDTH.get
+  override def getBlockSize: Int = LsuL1.LINE_BYTES.get; override def vectorWordWidth: Int = LsuL1.CPU_DATA_WIDTH.get; override def vectorStoreBufferPtrWidth: Int = log2Up(storeBufferOps max 1) + 1
 
   // bus refer to the IO memory bus
   def busParam = LsuCachelessBusParam(
@@ -297,7 +297,7 @@ class LsuPlugin(var layer : LaneLayer,
     val FROM_LSU = Payload(Bool())
     val FROM_WB = Payload(Bool())
     val FORCE_PHYSICAL = Payload(Bool())
-    val FROM_PREFETCH = Payload(Bool())
+    val FROM_PREFETCH = Payload(Bool()); val vengine = vectorEngine generate new LsuVectorEngine(vectorEnginePort.get, cachedBits)
     val MMU_FAILURE, MMU_PAGE_FAULT = Payload(Bool()); val PMP_UPPER_FAULT = Payload(Bool()) // wide L1 word: PMP denies its upper LSLEN half
     val GUEST_MMU_FAILURE, GUEST_MMU_PAGE_FAULT = Payload(Bool())
 
@@ -444,7 +444,7 @@ class LsuPlugin(var layer : LaneLayer,
 
     // Collect the different request and interface them with the L1 cache as well as the MMU
     val onAddress0 = new elp.Execute(addressAt){
-      FORCE_PHYSICAL := FROM_ACCESS || FROM_WB
+      FORCE_PHYSICAL := (if (vectorEngine) FROM_ACCESS || FROM_WB || vengine.FROM_ENGINE else FROM_ACCESS || FROM_WB)
       val LOAD_MMU = insert(LOAD || CLEAN || INVALIDATE)
       val request = AddressTranslationReq(
         PRE_ADDRESS    = l1.MIXED_ADDRESS,
@@ -537,7 +537,7 @@ class LsuPlugin(var layer : LaneLayer,
       val fromHp = hp.nonEmpty generate new Area {
         val feed = hp.get.io.get
         val port = ports.addRet(Stream(LsuL1Cmd()))
-        port.arbitrationFrom(feed)
+        if (vectorEngine) port.arbitrationFrom(feed.haltWhen(vengine.io.starving)) else port.arbitrationFrom(feed)
         port.op := LsuL1CmdOpcode.PREFETCH
         port.address := feed.address
         port.store := feed.unique
@@ -569,7 +569,7 @@ class LsuPlugin(var layer : LaneLayer,
         port.op := LsuL1CmdOpcode.STORE_BUFFER
         storeBuffer.pop.ready := port.ready || flush
         port.storeId := storeBuffer.pop.op.storeId
-      }
+      }; val engine = vectorEngine generate new Area { val waiter = new L1Waiter; val req = vengine.request(ports, waiter.valid, if (withStoreBuffer) storeBuffer.empty else True, withStoreBuffer); host[DispatchPlugin].haltDispatchWhen(req.sbWaiter || vengine.io.starving) }
 
       // Let's arbitrate all those request and connect the arbitered output to the pipeline / L1
       val arbiter = StreamArbiterFactory().noLock.lowerFirst.buildOn(ports)
@@ -589,7 +589,7 @@ class LsuPlugin(var layer : LaneLayer,
       l1.PREFETCH := arbiter.io.output.op === LsuL1CmdOpcode.PREFETCH
       l1.FLUSH := arbiter.io.output.op === LsuL1CmdOpcode.FLUSH
       Decode.STORE_ID := arbiter.io.output.storeId
-      FROM_ACCESS := arbiter.io.output.op === LsuL1CmdOpcode.ACCESS
+      FROM_ACCESS := (if (vectorEngine) arbiter.io.output.op === LsuL1CmdOpcode.ACCESS && !arbiter.io.chosenOH(engine.req.index) else arbiter.io.output.op === LsuL1CmdOpcode.ACCESS); if (vectorEngine) { vengine.FROM_ENGINE := arbiter.io.chosenOH(engine.req.index); vengine.TAG := engine.req.cmd.tag; vengine.DATA := engine.req.cmd.data; when(vengine.FROM_ENGINE) { l1.MASK := engine.req.cmd.mask } }
       FROM_WB := arbiter.io.output.op === LsuL1CmdOpcode.STORE_BUFFER
       FROM_LSU := arbiter.io.output.op === LsuL1CmdOpcode.LSU
       FROM_PREFETCH := arbiter.io.output.op === LsuL1CmdOpcode.PREFETCH
@@ -1065,15 +1065,15 @@ class LsuPlugin(var layer : LaneLayer,
       abords += mmuNeeded && (MMU_FAILURE || GUEST_MMU_FAILURE)
       abords += FROM_LSU && (fenceTrap.doIt || fenceTrap.doItReg)
       if(withStoreBuffer && withL1Cmb) abords += (l1.CLEAN || l1.INVALID) && wb.hit
-      if(withStoreBuffer) abords += wb.loadHazard || wb.selfHazard
-
+      if(withStoreBuffer) abords += wb.loadHazard || wb.selfHazard; if (vectorEngine) abords += vengine.FROM_ENGINE && !vengine.io.accept // an access issued before a retry
+      val engineOverlap = vectorEngine generate (isValid && SEL && FROM_LSU && !VECTOR && !FENCE && (l1.LOAD || l1.STORE) && vengine.io.scalar.hit); if (vectorEngine) { abords += engineOverlap; when(engineOverlap) { lsuTrap := True; trapPort.exception := False; trapPort.code := TrapReason.REDO } } // a scalar access into a pending vector transfer retries
       skipsWrite += l1.MISS || l1.MISS_UNIQUE
       skipsWrite += l1.FAULT
       skipsWrite += preCtrl.MISS_ALIGNED
       skipsWrite += FROM_LSU && (onTrigger.HIT || pmpFault)
       skipsWrite += FROM_PREFETCH
       if(withZalrsc) skipsWrite += l1.ATOMIC && !(l1.LOAD || l1.EXECUTE) && scMiss
-      if (withStoreBuffer) skipsWrite += wb.selfHazard || !FROM_WB && wb.hit
+      if (withStoreBuffer) skipsWrite += wb.selfHazard || !FROM_WB && wb.hit; if (vectorEngine) skipsWrite += vengine.FROM_ENGINE && !vengine.io.accept || engineOverlap
 
       l1.ABORD := abords.orR
       l1.SKIP_WRITE := skipsWrite.orR
@@ -1206,6 +1206,56 @@ class LsuPlugin(var layer : LaneLayer,
         val upperBytes = fire && apply(l1.MASK)(cachedBits / 8 - 1 downto LSLEN.get / 8).orR
         val upperDenied = fire && apply(port.ACCESS_FAULT)
         val ioDenied = fire && apply(onPma.CACHED_RSP).fault
+      }
+    }
+
+    // Results of committed vector transfers: a failed access retries after its refill or the store-buffer drain
+    val engineCtrl = vectorEngine generate new elp.Execute(ctrlAt) {
+      val io = vengine.io
+      val sel = l1.SEL && vengine.FROM_ENGINE
+      val sbHit = if (withStoreBuffer) onCtrl.wb.hit else False
+      io.rsp.valid := sel && !elp.isFreezed()
+      io.rsp.tag := vengine.TAG
+      io.rsp.ok := !l1.HAZARD && !l1.MISS && !l1.MISS_UNIQUE && !sbHit
+      io.rsp.storeBufferHit := sbHit
+      io.rsp.error := l1.FAULT || onCtrl.pmpFault || onPma.CACHED_RSP.fault
+      io.rsp.data := l1.READ_DATA
+      val accepted = io.rsp.valid && io.accept
+      when(accepted && !io.rsp.ok) {
+        onAddress0.engine.waiter.capture(down)
+        if (withStoreBuffer) when(sbHit) { onAddress0.engine.req.sbWaiter := True }
+      }
+      when(sel) { l1.WRITE_DATA := vengine.DATA }
+      io.storeBuffer.push := (if (withStoreBuffer) storeBuffer.push.valid else False)
+      io.storeBuffer.free := (if (withStoreBuffer) l1.SEL && FROM_WB && !elp.isFreezed() && !onCtrl.wb.selfHazard && !onCtrl.traps.l1Failed else False)
+      io.storeBuffer.empty := (if (withStoreBuffer) storeBuffer.empty else True)
+      io.storeBuffer.occupancy := (if (withStoreBuffer) storeBuffer.ops.occupancy.resized else U(0))
+      io.scalar.address := l1.PHYSICAL_ADDRESS
+      io.scalar.retry := onCtrl.engineOverlap && !elp.isFreezed()
+
+      // A committed store into the reserved word clears the reservation, as a scalar store does
+      if (withZalrsc) when(accepted && l1.STORE && vengine.hitsReservation(onCtrl.lrsc.address, l1.PHYSICAL_ADDRESS, l1.MASK)) {
+        onCtrl.lrsc.reserved := False
+      }
+
+      // The check reports the physical range it translated
+      val check = vector.port.get.rsp.check
+      check.physical := l1.PHYSICAL_ADDRESS
+      check.lastPhysical := apply(onAddress0.range.port.keys.TRANSLATED)
+      check.refill := onCtrl.rangeResult.refill
+
+      // Committed transfers train the prefetcher with their virtual address and instruction PC
+      if (vectorProbe) when(accepted) {
+        commitProbe.valid := True
+        commitProbe.address := io.virtual.resized
+        commitProbe.load := !l1.STORE
+        commitProbe.store := l1.STORE
+        commitProbe.trap := False
+        commitProbe.miss := l1.MISS || l1.MISS_UNIQUE || l1.HAZARD
+        commitProbe.io := False
+        commitProbe.prefetchFailed := False
+        commitProbe.pc := io.pc
+        commitProbe.vector := True
       }
     }
     buildBefore.release()

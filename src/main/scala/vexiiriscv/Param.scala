@@ -201,6 +201,9 @@ class ParamSimple() {
   var vectorClassOverlap = false
   var vectorMemoryOverlap = false
   var vectorMemoryCheck = false
+  var vectorMemoryDecoupled = false; var vectorMemoryScalarCompare = false
+  var vectorBeatGather = false; var vectorSegmentBeats = false; var vectorScalarSources = false
+  var debugHangProbe = false
   var vectorPrefetchTrain = false
   var vectorMemoryWidth = 0 // L1 word for vector beats in bits; 0 keeps the scalar LSU width
   var narrowIoWindow = false
@@ -641,6 +644,8 @@ class ParamSimple() {
     if (extension.withZve32x && vectorChaining) r += "vch"
     if (extension.withZve32x && vectorClassOverlap) r += "vcx"
     if (extension.withZve32x && vectorMemoryCheck) r += "vmc"
+    if (extension.withZve32x && vectorMemoryDecoupled) r += "vmd"; if (extension.withZve32x && vectorMemoryScalarCompare) r += "vmsc"
+    if (extension.withZve32x && vectorBeatGather) r += "vbg"; if (extension.withZve32x && vectorSegmentBeats) r += "vsb"; if (extension.withZve32x && vectorScalarSources) r += "vss"
     if (extension.withZve32x && vectorMemoryOverlap) r += "vmo"
     if (extension.withZve32x && vectorMemoryWidth != 0) r += s"vmw$vectorMemoryWidth"
     if (extension.withZve32x && vectorPrefetchTrain) r += "vpt"
@@ -958,6 +963,18 @@ class ParamSimple() {
     opt[Unit]("vector-class-overlap").action { (v, c) => vectorClassOverlap = true }
       .text("Let ordinary and multiply beat commands overlap; requires --vector-beat-mul and --vector-overlap.")
     opt[Unit]("vector-memory-check").action { (v, c) => vectorMemoryCheck = true }
+    opt[Unit]("debug-hang-probe").action { (v, c) => debugHangProbe = true }
+      .text("Register commit, dispatch and vector state into mark_debug signals for an FPGA logic analyzer.")
+    opt[Unit]("vector-memory-decoupled").action { (v, c) => vectorMemoryDecoupled = true }
+      .text("Commit checked unit-stride vector memory after its range check and transfer it afterwards in a memory engine; needs --vector-memory-check and --vector-memory-overlap.")
+    opt[Unit]("vector-memory-scalar-compare").action { (v, c) => vectorMemoryScalarCompare = true }
+      .text("Let scalar loads and stores run while the memory engine is busy unless they touch a line of a pending transfer; needs --vector-memory-decoupled.")
+    opt[Unit]("vector-beat-gather").action { (v, c) => vectorBeatGather = true }
+      .text("Run vrgather.vv a destination word at a time, reading only the source words its indices select.")
+    opt[Unit]("vector-segment-beats").action { (v, c) => vectorSegmentBeats = true }
+      .text("Load unmasked unit-stride segments as whole L1 words and split their fields in a buffer; needs beat memory.")
+    opt[Unit]("vector-scalar-sources").action { (v, c) => vectorScalarSources = true }
+      .text("Start vcpop.m, vfirst.m and vmv.x.s once no outstanding vector instruction writes their sources, on a dedicated VRF read port; needs --vector-memory-overlap and --vector-scalar-unfenced.")
     opt[Unit]("vector-memory-overlap").action { (v, c) => vectorMemoryOverlap = true }
       .text("Start vector loads and stores behind older queued arithmetic; requires the vector queue and --vector-overlap.")
     opt[Unit]("vector-prefetch-train").action { (v, c) => vectorPrefetchTrain = true }
@@ -1033,6 +1050,10 @@ class ParamSimple() {
       assert(!vectorChaining || vectorQueue > 0 && vectorOverlap, "--vector-chaining needs the vector queue and --vector-overlap")
       assert(!vectorClassOverlap || vectorBeatMul && vectorOverlap, "--vector-class-overlap needs --vector-beat-mul and --vector-overlap")
       assert(!vectorMemoryCheck || lsuL1Enable, "--vector-memory-check needs the L1 LSU")
+      assert(!vectorMemoryDecoupled || vectorMemoryCheck && vectorMemoryOverlap && vectorBeatMemory, "--vector-memory-decoupled needs --vector-memory-check, --vector-memory-overlap and beat memory")
+      assert(!vectorMemoryDecoupled || lsuCpuDataWidth <= vectorDlen, "--vector-memory-decoupled needs an L1 word no wider than DLEN"); assert(!vectorMemoryScalarCompare || vectorMemoryDecoupled, "--vector-memory-scalar-compare needs --vector-memory-decoupled")
+      assert(!vectorScalarSources || vectorMemoryOverlap && vectorScalarUnfenced && vectorTrapE0, "--vector-scalar-sources needs --vector-memory-overlap, --vector-scalar-unfenced and --vector-trap-e0")
+      assert(!vectorSegmentBeats || vectorBeatMemory && vectorDlen == 128 && lsuCpuDataWidth == 128, "--vector-segment-beats needs beat memory with a 128-bit L1 word and DLEN 128")
       assert(!vectorMemoryOverlap || vectorQueue > 0 && vectorOverlap, "--vector-memory-overlap needs the vector queue and --vector-overlap")
       assert(!(vectorOverlap || vectorNoFence) || vectorQueue > 0, "--vector-overlap and --vector-nofence need the vector queue")
       assert(!vectorScalarUnfenced || vectorQueue > 0 && vectorNoFence, "--vector-scalar-unfenced needs the vector queue and --vector-nofence")
@@ -1050,6 +1071,7 @@ class ParamSimple() {
       assert(!vectorPrefetchTrain, "--vector-prefetch-train needs a vector extension")
       assert(!vectorScalarUnfenced, "--vector-scalar-unfenced needs a vector extension")
       assert(!vectorMemoryCheck, "--vector-memory-check needs a vector extension")
+      assert(!vectorMemoryDecoupled, "--vector-memory-decoupled needs a vector extension")
     }
 
     plugins += new riscv.RiscvPlugin(xlen, hartCount, isa = extension.getIsaNameArray(includeIgnored = true).toSet)
@@ -1303,7 +1325,7 @@ class ParamSimple() {
     if(lsuL1Enable){
       val needLlc = extension.withZicbom && (withRvcbmLlc || lsuL1Coherency)
       plugins += new LsuPlugin(
-        withVector = extension.withZve32x, vectorCheck = extension.withZve32x && vectorMemoryCheck, vectorElen = if (extension.withZve64x) 64 else 32, vectorBeat = extension.withZve32x && vectorBeatMemory, vectorProbe = extension.withZve32x && vectorPrefetchTrain,
+        withVector = extension.withZve32x, vectorCheck = extension.withZve32x && vectorMemoryCheck, vectorEngine = extension.withZve32x && vectorMemoryDecoupled, vectorElen = if (extension.withZve64x) 64 else 32, vectorBeat = extension.withZve32x && vectorBeatMemory, vectorProbe = extension.withZve32x && vectorPrefetchTrain,
         timingParameter = extension.withRvh match {
           case true => lsuHypervisorTiming
           case false => lsuTiming
@@ -1512,12 +1534,14 @@ class ParamSimple() {
       plugins += new execute.vector.VectorCsrPlugin(vlen = vlen, withAccessHold = vectorQueue > 0)
       plugins += new execute.vector.VectorPlugin(early0, dlen = vectorDlen, elen = if (extension.withZve64x) 64 else 32, queueDepth = vectorQueue,
         beatSlides = vectorBeatSlides, beatCompress = vectorBeatCompress, overlapIssue = vectorOverlap, noFence = vectorNoFence, trapAtE0 = vectorTrapE0, beatMul = vectorBeatMul, chaining = vectorChaining,
-        classOverlap = vectorClassOverlap, memoryOverlap = vectorMemoryOverlap, scalarUnfenced = vectorScalarUnfenced, memoryCheck = vectorMemoryCheck)
+        classOverlap = vectorClassOverlap, memoryOverlap = vectorMemoryOverlap, scalarUnfenced = vectorScalarUnfenced, memoryCheck = vectorMemoryCheck, memoryDecoupled = vectorMemoryDecoupled, scalarCompare = vectorMemoryScalarCompare,
+        beatGather = vectorBeatGather, segmentBeats = vectorSegmentBeats, scalarSources = vectorScalarSources)
     }
 
     plugins += new WhiteboxerPlugin(
       withOutputs = withWhiteboxerOutputs
     )
+    if (debugHangProbe) plugins += new misc.HangProbePlugin()
   }
 }
 

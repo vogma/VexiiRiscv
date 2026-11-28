@@ -46,8 +46,10 @@ case class VectorElementCmd(p: VectorRegFileParam, xlen: Int) extends Bundle {
 // With ELEN 64 an active SEW-64 multiply takes three passes of the 33 x 33 multiplier, reading its element in each,
 // and the divider, iota counts, gather indices and permuted data are 64 bits wide.
 // vcpop and vfirst take one DLEN-bit mask word per cycle: read in t, mask in t+1, count and find in t+2.
+// beatGather runs vrgather.vv (and vrgatherei16.vv at SEW 16) a destination word at a time: it reads the index word,
+// then only the source words its active in-range indices select, and writes the word once.
 class VectorElementUnit(val p: VectorRegFileParam, val xlen: Int, val elen: Int = 32, val slides: Boolean = false,
-                        val beatCompress: Boolean = false, val beatMul: Boolean = false) extends Component {
+                        val beatCompress: Boolean = false, val beatMul: Boolean = false, val beatGather: Boolean = false) extends Component {
   require((p.dlen == 64 || p.dlen == 128) && p.readPorts >= 3)
   require(xlen == 32 || xlen == 64)
   require(elen == 32 || elen == 64)
@@ -321,7 +323,8 @@ class VectorElementUnit(val p: VectorRegFileParam, val xlen: Int, val elen: Int 
     val compress = if (beatCompress) False else is(VectorElementOp.COMPRESS)
     val vectorIndex = gather && !command.scalarOperand
     val indexSew = is(VectorElementOp.GATHEREI16) ? U(1, 2 bits) | command.sew
-    val advance = running && permute
+    val wordwise = if (beatGather) vectorIndex && (is(VectorElementOp.GATHER) || command.sew === 1) else False
+    val advance = running && permute && !wordwise
     val active = advance && command.vl =/= 0 && (compress || command.unmasked || io.v0(index))
     val last = advance && (command.vl === 0 || index.resize(offsetWidth) + 1 >= command.vl)
     val indexOffset = (index.resize(offsetWidth) << indexSew).resize(offsetWidth)
@@ -406,7 +409,126 @@ class VectorElementUnit(val p: VectorRegFileParam, val xlen: Int, val elen: Int 
     }
   }
 
+  // Word gather: fetch index words into a small FIFO, decoded; for each destination word read the selected source
+  // words one per cycle, merge their bytes, then write the word with its active body bytes.
+  val wordGather = beatGather generate new Area {
+    val wordBytes = p.beatBytes
+    val byteWidth = log2Up(wordBytes)
+    val groupWords = 8 << p.beatWidth
+    val srcWidth = log2Up(groupWords)
+    val dWidth = offsetWidth - byteWidth
+    val active = running && permute && permutation.wordwise
+    val endByte = (command.vl.resize(offsetWidth) << command.sew).resize(offsetWidth)
+    val lastWord = ((endByte - 1) >> byteWidth).resize(dWidth)
+    val empty = command.vl === 0
+
+    case class Entry() extends Bundle {
+      val d = UInt(dWidth bits)
+      val srcWord = Vec.fill(wordBytes)(UInt(srcWidth bits))
+      val srcByte = Vec.fill(wordBytes)(UInt(byteWidth bits))
+      val take, enable = Bits(wordBytes bits)
+      val needed = Bits(groupWords bits)
+    }
+    val fifo = StreamFifo(Entry(), 4)
+    val fetchWord = Reg(UInt(dWidth + 1 bits))
+    val fetched = (fetchWord << byteWidth).resize(offsetWidth + 1) >= endByte.resize(offsetWidth + 1)
+    val inflight = RegInit(False)
+    val fetch = active && !empty && !fetched && fifo.io.availability > U(inflight).resized
+    when(io.cmd.valid) { fetchWord := 0 }
+    when(fetch) { fetchWord := fetchWord + 1 }
+    inflight := fetch
+    val fetchD = RegNext(fetchWord.resize(dWidth))
+    when(active) {
+      io.reads(0).cmd.valid := fetch
+      io.reads(0).cmd.payload := word(command.vs1, (fetchWord.resize(dWidth) << byteWidth).resize(offsetWidth))
+    }
+
+    // Decode the index word: per destination byte its source word and byte, and whether it is written
+    val rsp = io.reads(0).rsp
+    val sews = 0 to log2Up(elen / 8)
+    val decoded = fifo.io.push.payload
+    decoded.d := fetchD
+    val needed = Vec.fill(wordBytes)(Bits(groupWords bits))
+    for (b <- 0 until wordBytes) {
+      def at(s: Int) = {
+        val e = b >> s
+        val index = rsp(e * (8 << s), 8 << s bits).asUInt
+        val inRange = index < command.vlmax.resize(widthOf(index) max widthOf(command.vlmax))
+        val offset = ((index.resize(log2Up(p.vlen)) << s).resize(log2Up(p.vlen)) | U(b & ((1 << s) - 1), log2Up(p.vlen) bits))
+        (inRange, offset)
+      }
+      val options = sews.map(at)
+      val sel = command.sew
+      val inRange = sel.muxListDc(sews.map(s => s -> options(s)._1))
+      val offset = sel.muxListDc(sews.map(s => s -> options(s)._2))
+      val globalByte = (fetchD << byteWidth).resize(offsetWidth) | U(b, offsetWidth bits)
+      val element = (globalByte >> command.sew).resize(offsetWidth)
+      val body = element < command.vl.resize(offsetWidth)
+      val enabled = body && (command.unmasked || io.v0(element.resize(log2Up(p.vlen))))
+      decoded.srcWord(b) := (offset >> byteWidth).resize(srcWidth)
+      decoded.srcByte(b) := offset.resize(byteWidth)
+      decoded.enable(b) := enabled
+      decoded.take(b) := enabled && inRange
+      needed(b) := (enabled && inRange) ? UIntToOh(decoded.srcWord(b), groupWords) | B(0, groupWords bits)
+    }
+    decoded.needed := needed.reduce(_ | _)
+    fifo.io.push.valid := inflight
+    fifo.io.flush := io.cmd.valid
+
+    // One destination word at a time, one selected source word per cycle
+    val dValid = RegInit(False)
+    val dEntry = Reg(Entry())
+    val pending = Reg(Bits(groupWords bits))
+    val dFirst = Reg(Bool())
+    val pick = OHMasking.first(pending)
+    val remaining = pending & ~pick
+    val dFinish = dValid && remaining === 0
+    fifo.io.pop.ready := !dValid || dFinish
+    when(dValid) { pending := remaining; dFirst := False }
+    when(fifo.io.pop.fire) {
+      dValid := True
+      dEntry := fifo.io.pop.payload
+      pending := fifo.io.pop.payload.needed
+      dFirst := True
+    } elsewhen(dFinish) { dValid := False }
+    val pickWord = OHToUInt(pick).resize(srcWidth)
+    when(active) {
+      io.reads(1).cmd.valid := dValid && pending =/= 0
+      io.reads(1).cmd.payload := word(command.vs2, (pickWord << byteWidth).resize(offsetWidth))
+    }
+
+    val mValid = RegNext(dValid && active) init(False)
+    val mWord = RegNext(pickWord)
+    val mRead = RegNext(pending =/= 0)
+    val mFirst = RegNext(dFirst)
+    val mLast = RegNext(dFinish)
+    val mEntry = RegNext(dEntry)
+    val acc = Reg(Bits(p.dlen bits))
+    val source = io.reads(1).rsp.subdivideIn(8 bits)
+    val merged = Bits(p.dlen bits)
+    for (b <- 0 until wordBytes) {
+      val hit = mRead && mEntry.take(b) && mEntry.srcWord(b) === mWord
+      val base = mFirst ? B(0, 8 bits) | acc(b * 8, 8 bits)
+      merged(b * 8, 8 bits) := hit ? source(mEntry.srcByte(b)) | base
+    }
+    when(mValid) { acc := merged }
+
+    val wValid = RegNext(mValid && mLast) init(False)
+    val wLast = RegNext(mValid && mLast && mEntry.d === lastWord) init(False)
+    val wAddress = RegNext(word(command.vd, (mEntry.d << byteWidth).resize(offsetWidth)))
+    val wData = RegNext(merged)
+    val wMask = RegNext(mEntry.enable)
+    when(wValid) {
+      io.write.valid := True
+      io.write.address := wAddress
+      io.write.data := wData
+      io.write.mask := wMask
+    }
+    val finish = wLast || active && empty
+    when(finish) { running := False }
+  }
+
   // The VRF holds every written element when done rises
-  io.done := RegNext(writeback.last || permutation.last3) init(False)
+  io.done := RegNext(writeback.last || permutation.last3 || (if (beatGather) wordGather.finish else False)) init(False)
   when(io.done) { busy := False }
 }

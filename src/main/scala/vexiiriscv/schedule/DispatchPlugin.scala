@@ -52,8 +52,8 @@ class DispatchPlugin(var dispatchAt : Int,
   val hmKeys = mutable.LinkedHashSet[Payload[_ <: Data]]()
   val fenceOlderOps = mutable.LinkedHashSet[MicroOp]()
   def fenceOlder(op : MicroOp) = fenceOlderOps += op
-  def haltDispatchWhen(cond : Bool) = api.haltDispatch.setWhen(cond)
-  def addDispatchCtx(that : NamedType[_ <: Data]) = hmKeys += that
+  def haltDispatchWhen(cond : Bool) = api.haltDispatch.setWhen(cond); val dispatchHolds = mutable.ArrayBuffer[(Payload[Bool], MicroOp => Boolean, Bool)]()
+  def addDispatchCtx(that : NamedType[_ <: Data]) = hmKeys += that; def holdDispatchOf(key : Payload[Bool], ops : MicroOp => Boolean, cond : Bool) = dispatchHolds += ((key, ops, cond)) // ops wait while cond; key travels down the lanes
 
   val api = during build new Area{
     val haltDispatch = False
@@ -130,7 +130,7 @@ class DispatchPlugin(var dispatchAt : Int,
     for (uop <- mayFlushUops) dp.addMicroOpDecoding(uop, MAY_FLUSH, True)
     for (uop <- dontFlushUops) dp.addMicroOpDecoding(uop, DONT_FLUSH, True)
     for (uop <- dontFlushFromLanesUops) dp.addMicroOpDecoding(uop, DONT_FLUSH_FROM_LANES, True)
-    for (uop <- fenceOlderOps) dp.addMicroOpDecoding(uop, FENCE_OLDER, True)
+    for (uop <- fenceOlderOps) dp.addMicroOpDecoding(uop, FENCE_OLDER, True); val holdKeys = for ((key, ops, cond) <- dispatchHolds) yield { dp.addMicroOpDecodingDefault(key, False); for (op <- lanesLayers.flatMap(_.uops.values.map(_.uop)).distinct if ops(op)) dp.addMicroOpDecoding(op, key, True); hmKeys.add(key); key -> cond }
 
     // Generate upstream up dontFlush precise decoding
     case class DontFlushSpec(at: Int, value: Payload[Bool])
@@ -426,7 +426,7 @@ class DispatchPlugin(var dispatchAt : Int,
         val layersHits = c.ctx.laneLayerHits & ~c.rsHazards & ~c.reservationHazards & eusToLayers(eusFree(id))
         val layerOh = OHMasking.firstV2(layersHits)
         val eusOh = layersToEus(layerOh)
-        val doIt = c.ctx.valid && !c.flushHazards && !c.fenceOlderHazards && layerOh.orR && hartFree(id)(c.ctx.hartId) && !candHazard
+        val doIt = if (holdKeys.isEmpty) c.ctx.valid && !c.flushHazards && !c.fenceOlderHazards && layerOh.orR && hartFree(id)(c.ctx.hartId) && !candHazard else c.ctx.valid && !c.flushHazards && !c.fenceOlderHazards && layerOh.orR && hartFree(id)(c.ctx.hartId) && !candHazard && !holdKeys.map { case (key, cond) => c.ctx.hm(key) && cond }.reduce(_ || _)
         eusFree(id + 1) := eusFree(id) & (~eusOh).orMask(!doIt)
         hartFree(id + 1) := hartFree(id) & (~UIntToOh(c.ctx.hartId)).orMask(!c.ctx.valid || doIt)
         c.fire := doIt && !eupp.isFreezed() && !api.haltDispatch

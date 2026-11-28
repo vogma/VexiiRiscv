@@ -38,5 +38,6 @@ class VectorRangeLsu(lsu : LsuPlugin, vector : VectorLsuHooks, ats : AddressTran
       e(last.PAGE_FAULT) || e(last.ACCESS_FAULT) || e(last.REFILL) ||
       e(cached).fault || e(pma.RSP).fault
     val hazard = e(first.HAZARD) || e(last.HAZARD)
+    val refill = e(first.REFILL) || e(last.REFILL)
   }
 }
