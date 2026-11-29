@@ -203,6 +203,7 @@ class ParamSimple() {
   var vectorMemoryCheck = false
   var vectorMemoryDecoupled = false; var vectorMemoryScalarCompare = false
   var vectorBeatGather = false; var vectorSegmentBeats = false; var vectorScalarSources = false
+  var vectorLoadWritePort = false
   var debugHangProbe = false
   var vectorPrefetchTrain = false
   var vectorMemoryWidth = 0 // L1 word for vector beats in bits; 0 keeps the scalar LSU width
@@ -644,7 +645,7 @@ class ParamSimple() {
     if (extension.withZve32x && vectorChaining) r += "vch"
     if (extension.withZve32x && vectorClassOverlap) r += "vcx"
     if (extension.withZve32x && vectorMemoryCheck) r += "vmc"
-    if (extension.withZve32x && vectorMemoryDecoupled) r += "vmd"; if (extension.withZve32x && vectorMemoryScalarCompare) r += "vmsc"
+    if (extension.withZve32x && vectorMemoryDecoupled) r += "vmd"; if (extension.withZve32x && vectorLoadWritePort) r += "vlwp"; if (extension.withZve32x && vectorMemoryScalarCompare) r += "vmsc"
     if (extension.withZve32x && vectorBeatGather) r += "vbg"; if (extension.withZve32x && vectorSegmentBeats) r += "vsb"; if (extension.withZve32x && vectorScalarSources) r += "vss"
     if (extension.withZve32x && vectorMemoryOverlap) r += "vmo"
     if (extension.withZve32x && vectorMemoryWidth != 0) r += s"vmw$vectorMemoryWidth"
@@ -967,6 +968,8 @@ class ParamSimple() {
       .text("Register commit, dispatch and vector state into mark_debug signals for an FPGA logic analyzer.")
     opt[Unit]("vector-memory-decoupled").action { (v, c) => vectorMemoryDecoupled = true }
       .text("Commit checked unit-stride vector memory after its range check and transfer it afterwards in a memory engine; needs --vector-memory-check and --vector-memory-overlap.")
+    opt[Unit]("vector-load-write-port").action { (v, c) => vectorLoadWritePort = true }
+      .text("Give load data a second VRF write port beside the vector units; needs --vector-memory-decoupled.")
     opt[Unit]("vector-memory-scalar-compare").action { (v, c) => vectorMemoryScalarCompare = true }
       .text("Let scalar loads and stores run while the memory engine is busy unless they touch a line of a pending transfer; needs --vector-memory-decoupled.")
     opt[Unit]("vector-beat-gather").action { (v, c) => vectorBeatGather = true }
@@ -1051,6 +1054,7 @@ class ParamSimple() {
       assert(!vectorClassOverlap || vectorBeatMul && vectorOverlap, "--vector-class-overlap needs --vector-beat-mul and --vector-overlap")
       assert(!vectorMemoryCheck || lsuL1Enable, "--vector-memory-check needs the L1 LSU")
       assert(!vectorMemoryDecoupled || vectorMemoryCheck && vectorMemoryOverlap && vectorBeatMemory, "--vector-memory-decoupled needs --vector-memory-check, --vector-memory-overlap and beat memory")
+      assert(!vectorLoadWritePort || vectorMemoryDecoupled, "--vector-load-write-port needs --vector-memory-decoupled")
       assert(!vectorMemoryDecoupled || lsuCpuDataWidth <= vectorDlen, "--vector-memory-decoupled needs an L1 word no wider than DLEN"); assert(!vectorMemoryScalarCompare || vectorMemoryDecoupled, "--vector-memory-scalar-compare needs --vector-memory-decoupled")
       assert(!vectorScalarSources || vectorMemoryOverlap && vectorScalarUnfenced && vectorTrapE0, "--vector-scalar-sources needs --vector-memory-overlap, --vector-scalar-unfenced and --vector-trap-e0")
       assert(!vectorSegmentBeats || vectorBeatMemory && vectorDlen == 128 && lsuCpuDataWidth == 128, "--vector-segment-beats needs beat memory with a 128-bit L1 word and DLEN 128")
@@ -1535,7 +1539,8 @@ class ParamSimple() {
       plugins += new execute.vector.VectorPlugin(early0, dlen = vectorDlen, elen = if (extension.withZve64x) 64 else 32, queueDepth = vectorQueue,
         beatSlides = vectorBeatSlides, beatCompress = vectorBeatCompress, overlapIssue = vectorOverlap, noFence = vectorNoFence, trapAtE0 = vectorTrapE0, beatMul = vectorBeatMul, chaining = vectorChaining,
         classOverlap = vectorClassOverlap, memoryOverlap = vectorMemoryOverlap, scalarUnfenced = vectorScalarUnfenced, memoryCheck = vectorMemoryCheck, memoryDecoupled = vectorMemoryDecoupled, scalarCompare = vectorMemoryScalarCompare,
-        beatGather = vectorBeatGather, segmentBeats = vectorSegmentBeats, scalarSources = vectorScalarSources)
+        beatGather = vectorBeatGather, segmentBeats = vectorSegmentBeats, scalarSources = vectorScalarSources,
+        loadWritePort = vectorLoadWritePort)
     }
 
     plugins += new WhiteboxerPlugin(

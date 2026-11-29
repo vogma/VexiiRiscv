@@ -7,7 +7,8 @@ import spinal.lib._
 case class VectorRegFileParam(vlen: Int = 128,
                              dlen: Int = 64,
                              readPorts: Int = 3,
-                             ramStyle: String = "distributed") {
+                             ramStyle: String = "distributed",
+                             loadWritePort: Boolean = false) {
   assert(isPow2(vlen) && isPow2(dlen), "VLEN and DLEN must be powers of two")
   assert(dlen >= 32 && dlen <= vlen, "need 32 <= DLEN <= VLEN")
   assert(readPorts >= 1)
@@ -48,6 +49,9 @@ class VectorRegFile(val p: VectorRegFileParam) extends Component {
     val v0 = out Bits (vlen bits)
     val initHold = out Bool()
     val writeEvent = master(Flow(VrfWriteCmd(p)))
+    // A second write port for load data, beside the unit write port
+    val loadWrite = loadWritePort generate slave(Flow(VrfWriteCmd(p)))
+    val loadWriteEvent = loadWritePort generate master(Flow(VrfWriteCmd(p)))
   }
 
   val initializer = new Area {
@@ -69,8 +73,30 @@ class VectorRegFile(val p: VectorRegFileParam) extends Component {
     writePort.mask.setAll()
   }
   io.writeEvent := writePort
+  // The hazard checks keep the two ports on different registers; a same-word write would keep the load data
+  val loadPort = loadWritePort generate new Area {
+    val port = Flow(VrfWriteCmd(p))
+    port := io.loadWrite
+    when(io.initHold) { port.valid := False }
+    io.loadWriteEvent := port
+    assert(!(port.valid && writePort.valid && port.address === writePort.address), "VRF unit and load write the same word")
+  }
+  val writePorts = Seq(writePort) ++ (if (loadWritePort) Seq(loadPort.port) else Nil)
 
-  val storage = new Area {
+  // Two write ports: a flop array, written by both ports and read like the single-port memory
+  val flops = loadWritePort generate new Area {
+    val words = Vec.fill(wordCount)(Reg(Bits(dlen bits)))
+    for (port <- writePorts; w <- 0 until wordCount; byte <- 0 until beatBytes) {
+      when(port.valid && port.address === w && port.mask(byte)) {
+        words(w)(byte * 8, 8 bits) := port.data(byte * 8, 8 bits)
+      }
+    }
+    for (port <- io.reads) {
+      port.rsp := RegNextWhen(words(port.cmd.payload), port.cmd.valid && !io.initHold)
+    }
+  }
+
+  val storage = !loadWritePort generate new Area {
     val ram = Mem.fill(wordCount)(Bits(dlen bits))
     ram.addAttribute("ram_style", ramStyle)
     ram.write(
@@ -92,12 +118,14 @@ class VectorRegFile(val p: VectorRegFileParam) extends Component {
   // Shadow copy of v0 (words 0 until beatsPerReg), kept in flops.
   val v0Shadow = new Area {
     val value = Reg(Bits(vlen bits))
-    val hitsV0 = writePort.valid && (writePort.address >> beatWidth) === 0
-    val beat = if (beatWidth == 0) U(0, 1 bits) else writePort.address.resize(beatWidth)
+    for (port <- writePorts) {
+      val hitsV0 = port.valid && (port.address >> beatWidth) === 0
+      val beat = if (beatWidth == 0) U(0, 1 bits) else port.address.resize(beatWidth)
 
-    for (b <- 0 until beatsPerReg; byte <- 0 until beatBytes) {
-      when(hitsV0 && beat === b && writePort.mask(byte)) {
-        value(b * dlen + byte * 8, 8 bits) := writePort.data(byte * 8, 8 bits)
+      for (b <- 0 until beatsPerReg; byte <- 0 until beatBytes) {
+        when(hitsV0 && beat === b && port.mask(byte)) {
+          value(b * dlen + byte * 8, 8 bits) := port.data(byte * 8, 8 bits)
+        }
       }
     }
     io.v0 := value

@@ -97,7 +97,8 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
                    val classOverlap : Boolean = false,
                    val memoryOverlap : Boolean = false, val scalarUnfenced : Boolean = false, val memoryCheck : Boolean = false,
                    val memoryDecoupled : Boolean = false, val scalarCompare : Boolean = false,
-                   val beatGather : Boolean = false, val segmentBeats : Boolean = false, val scalarSources : Boolean = false)
+                   val beatGather : Boolean = false, val segmentBeats : Boolean = false, val scalarSources : Boolean = false,
+                   val loadWritePort : Boolean = false)
   extends FiberPlugin with InitService {
   require(elen == 32 || elen == 64)
   require(!beatCompress || beatSlides, "beat compress requires beat slides")
@@ -110,11 +111,13 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
   require(!scalarCompare || memoryDecoupled, "scalarCompare needs memoryDecoupled")
   require(!segmentBeats || withMemory && memoryOverlap && dlen == 128, "segmentBeats needs memory, memoryOverlap and DLEN 128")
   require(!scalarSources || memoryOverlap && scalarUnfenced && trapAtE0, "scalarSources needs memoryOverlap, scalarUnfenced and trapAtE0")
+  require(!loadWritePort || memoryDecoupled, "loadWritePort needs memoryDecoupled")
   override def initHold(): Bool = regFile.vrf.io.initHold
 
   // Initialization must be available before the trap controller finishes building.
   val regFile = during build new Area {
-    val vrf = new VectorRegFile(VectorRegFileParam(vlen = host[VectorCsrService].vlen, dlen = dlen, readPorts = if (scalarSources) 6 else if (memoryOverlap) 5 else 3))
+    val vrf = new VectorRegFile(VectorRegFileParam(vlen = host[VectorCsrService].vlen, dlen = dlen, readPorts = if (scalarSources) 6 else if (memoryOverlap) 5 else 3,
+      loadWritePort = loadWritePort))
   }
 
   val SEL = Payload(Bool())
@@ -414,6 +417,9 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
     val element = new VectorElementUnit(vrf.p, XLEN, elen, beatSlides, beatCompress, beatMul, beatGather)
     vrf.io.write := arithmetic.io.write
     when(element.io.busy) { vrf.io.write := element.io.write }
+    // With a load write port, loads write there and never wait for a unit write
+    if (loadWritePort) vrf.io.loadWrite.setIdle()
+    val loadVrfWrite = if (loadWritePort) vrf.io.loadWrite else vrf.io.write
     arithmetic.io.v0 := vrf.io.v0
     element.io.v0 := vrf.io.v0
     for (i <- 0 until 3) {
@@ -468,7 +474,7 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
       val forward = new VectorReadForwarding(vrf.p)
       forward.io.write := vrf.io.writeEvent
       // Load data never forwards into a unit read: no older unit reads what a running load writes
-      if (memoryOverlap) forward.io.write.valid.allowOverride() := vrf.io.writeEvent.valid && !loadWrite
+      if (memoryOverlap && !loadWritePort) forward.io.write.valid.allowOverride() := vrf.io.writeEvent.valid && !loadWrite
       forward.io.older := olderWrite && arithmetic.io.busy && !element.io.busy && !vrf.io.initHold
       for (i <- 0 until 3) {
         forward.io.reads(i).cmd := arithmetic.io.reads(i).cmd
@@ -1411,12 +1417,12 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
           if (beats) assert(!rsp.fallback, "checked vector transfer failed its range proof")
         }
         when(write.valid) {
-          vrf.io.write := write
+          loadVrfWrite := write
         }
-        assert(!(write.valid && (arithmetic.io.write.valid || element.io.write.valid)), "VRF write port requested by a vector unit and a load")
+        if (!loadWritePort) assert(!(write.valid && (arithmetic.io.write.valid || element.io.write.valid)), "VRF write port requested by a vector unit and a load")
         // Unit writes cannot wait: a load that may write holds at this stage while a unit writes
         val unitWrite = memoryOverlap generate (arithmetic.io.write.valid || element.io.write.valid)
-        val conflict = memoryOverlap generate (isValid && MEM && !Decode.UOP(5) && unitWrite && (if (memoryCheck) !apply(DESCRIPTOR).check.enable else True))
+        val conflict = memoryOverlap generate (isValid && MEM && !Decode.UOP(5) && unitWrite && (if (memoryCheck) !apply(DESCRIPTOR).check.enable else True) && Bool(!loadWritePort))
         if (memoryOverlap) {
           elp.freezeWhen(conflict)
           loadWrite := write.valid
@@ -1440,8 +1446,8 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
         vrf.io.reads(indexPort).cmd := engine.reads(1).cmd
       }
       val unitWrite = arithmetic.io.write.valid || element.io.write.valid
-      engine.writeFree := !unitWrite && !memory.complete.write.valid
-      when(engine.write.valid) { vrf.io.write := engine.write }
+      engine.writeFree := (if (loadWritePort) True else !unitWrite) && !memory.complete.write.valid
+      when(engine.write.valid) { loadVrfWrite := engine.write }
       loadWrite.allowOverride := memory.complete.write.valid || engine.write.valid
 
       q.engine.live := engine.live
@@ -1644,6 +1650,11 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
       val vrfWriteAddress = CombInit(vrf.io.writeEvent.address).simPublic()
       val vrfWriteData = CombInit(vrf.io.writeEvent.data).simPublic()
       val vrfWriteMask = CombInit(vrf.io.writeEvent.mask).simPublic()
+      // The load write port: every load write when present, beside the unit write of the same cycle
+      val loadPortValid = loadWritePort generate CombInit(vrf.io.loadWriteEvent.valid).simPublic()
+      val loadPortAddress = loadWritePort generate CombInit(vrf.io.loadWriteEvent.address).simPublic()
+      val loadPortData = loadWritePort generate CombInit(vrf.io.loadWriteEvent.data).simPublic()
+      val loadPortMask = loadWritePort generate CombInit(vrf.io.loadWriteEvent.mask).simPublic()
 
       val vs = CombInit(vcs.vs).simPublic()
       // The E0 uop that sets VS Dirty and always commits afterwards (memory uops may trap instead)

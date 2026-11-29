@@ -70,6 +70,8 @@ class VexiiRiscvProbe(cpu : VexiiRiscv, kb : Option[konata.Backend], var withRvl
   var livenessThreshold = 32000l
   var vectorDeferReports = -1
   val vectorEngine = cpu.host.get[VectorPlugin].exists(_.memoryDecoupled)
+  // Load data has its own VRF write port: the unit port then never carries a load
+  val vectorLoadWritePort = cpu.host.get[VectorPlugin].exists(_.loadWritePort)
   var vectorDeferMemory = -1
   var vectorDeferHold = 0
   var vectorDeferEarly = false
@@ -844,23 +846,22 @@ class VexiiRiscvProbe(cpu : VexiiRiscv, kb : Option[konata.Backend], var withRvl
         val uop = hart.microOp(v.uopId.toInt)
         if(VectorTraceBuffer.queued(uop.instruction)) queueEvent(() => { hart.vectorTag(uop); () })
       }
-      if (v.vrfWriteValid.toBoolean) {
-        val address = v.vrfWriteAddress.toInt
+      // The unit write, then the load write of the same cycle (on its own port when present)
+      def vrfWrite(address : Int, data : BigInt, byteMask : BigInt, asLoad : Boolean) : Unit = {
         val reg = address * vectorBeatBytes / vectorBytes
         val offset = address * vectorBeatBytes % vectorBytes
         val mask = Array.fill((vectorBytes + 7) / 8)(0.toByte)
-        val data = v.vrfWriteData.toBigInt
-        for (b <- 0 until vectorBeatBytes if v.vrfWriteMask.toBigInt.testBit(b)) {
+        for (b <- 0 until vectorBeatBytes if byteMask.testBit(b)) {
           vectorShadow(reg)(offset + b) = (data >> (8 * b)).toByte
           val index = offset + b
           mask(index / 8) = (mask(index / 8) | (1 << (index % 8))).toByte
         }
         val write = (reg, mask, vectorShadow(reg).clone())
-        if(vectorEngine && v.engineTaps.write.toBoolean) {
+        if(asLoad && vectorEngine && v.engineTaps.write.toBoolean) {
           val hart = harts(0)
           hart.vectorReports.write(hart.vectorEngineTags(v.engineTaps.writeSlot.toInt).get, reg, mask, write._3)
           hart.vectorEngineWrites += 1
-        } else if((if(vectorMemoryOverlap) v.memoryWrite else v.memoryComplete).toBoolean) harts(0).openVector(harts(0).microOp(v.memoryUopId.toInt)).writes += write
+        } else if(asLoad) harts(0).openVector(harts(0).microOp(v.memoryUopId.toInt)).writes += write
         else {
           val hart = harts(0)
           val uop = hart.microOp(v.uopId.toInt)
@@ -872,6 +873,9 @@ class VexiiRiscvProbe(cpu : VexiiRiscv, kb : Option[konata.Backend], var withRvl
           } else uop.vectorWrites += write
         }
       }
+      if (v.vrfWriteValid.toBoolean) vrfWrite(v.vrfWriteAddress.toInt, v.vrfWriteData.toBigInt, v.vrfWriteMask.toBigInt,
+        !vectorLoadWritePort && (if(vectorMemoryOverlap) v.memoryWrite else v.memoryComplete).toBoolean)
+      if (vectorLoadWritePort && v.loadPortValid.toBoolean) vrfWrite(v.loadPortAddress.toInt, v.loadPortData.toBigInt, v.loadPortMask.toBigInt, true)
       if(vectorDeferEarly && vectorReportSignals.get.unitDone.toBoolean) {
         val hart = harts(0)
         val uop = hart.microOp(v.uopId.toInt)
