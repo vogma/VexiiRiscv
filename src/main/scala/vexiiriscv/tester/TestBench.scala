@@ -770,7 +770,7 @@ class TestOptions {
         if(v.engineFormStall.toBoolean) event("engine_form_stall")
         if(v.engineHold.toBoolean) event("engine_hold")
         if(v.engineCredit.toBoolean) event("engine_credit")
-        for (id <- 0 until 2) if (v.dispatchWait(id).toBoolean) event("dispatch_wait", id, v.dispatchBits(id).toBigInt)
+        for (id <- v.dispatchIds) if (v.dispatchWait(id).toBoolean) event("dispatch_wait", id, v.dispatchBits(id).toBigInt)
       }
       onSimEnd { out.close() }
     }

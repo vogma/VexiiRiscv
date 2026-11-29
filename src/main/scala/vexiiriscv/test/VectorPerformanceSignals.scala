@@ -97,8 +97,9 @@ class VectorPerformanceSignals(plugin: VectorPlugin) extends Area {
   // 6 older candidate, 7 halt, 8 freeze, 9 no lane, 10 hart taken
   private val dpl = v.dp.logic
   private val dp = v.dp
-  val dispatchWait = (0 until 2).map(id => tap(dpl.candidates(id).ctx.valid && !dpl.candidates(id).fire))
-  val dispatchBits = (0 until 2).map { id =>
+  val dispatchIds = 0 until (dpl.candidates.size min 2)
+  val dispatchWait = dispatchIds.map(id => tap(dpl.candidates(id).ctx.valid && !dpl.candidates(id).fire))
+  val dispatchBits = dispatchIds.map { id =>
     val c = dpl.candidates(id); val a = dpl.scheduler.arbiters(id)
     val held = if (md) c.ctx.hm(v.engineHolds.HELD) && v.engineHolds.busy else False
     val queued = if (md) c.ctx.hm(v.engineHolds.QUEUED) && !v.engineHolds.credit else False
