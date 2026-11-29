@@ -1057,11 +1057,11 @@ class ParamSimple() {
       assert(!vectorMemoryOverlap || vectorQueue > 0 && vectorOverlap, "--vector-memory-overlap needs the vector queue and --vector-overlap")
       assert(!(vectorOverlap || vectorNoFence) || vectorQueue > 0, "--vector-overlap and --vector-nofence need the vector queue")
       assert(!vectorScalarUnfenced || vectorQueue > 0 && vectorNoFence, "--vector-scalar-unfenced needs the vector queue and --vector-nofence")
-      assert(vectorMemoryWidth == 0 || vectorMemoryWidth == 128, s"--vector-memory-width must be 0 or 128, got $vectorMemoryWidth")
+      assert(vectorMemoryWidth == 0 || vectorMemoryWidth == 2 * xlen, s"--vector-memory-width must be 0 or 2 XLEN, got $vectorMemoryWidth")
       assert(!vectorPrefetchTrain || lsuHardwarePrefetch == "rpt", "--vector-prefetch-train needs --lsu-hardware-prefetch rpt")
       if (vectorMemoryWidth != 0) {
-        assert(xlen == 64 && !extension.withRvq, "--vector-memory-width=128 needs RV64 without Q (the L1 word must be twice the scalar width)")
-        assert(vectorDlen == 128, "--vector-memory-width=128 needs --vector-dlen=128")
+        assert(!extension.withRvq && !(xlen == 32 && extension.withRvd), "--vector-memory-width needs an L1 word twice the scalar width")
+        assert(vectorDlen == vectorMemoryWidth, "--vector-memory-width needs DLEN equal to the L1 word")
         assert(vectorBeatMemory, "--vector-memory-width=128 needs vector beat memory (drop --no-vector-beat-memory)")
         assert(pmpParam.pmpSize == 0 || pmpParam.granularity >= 8, "--vector-memory-width=128 needs a PMP granularity of at least 8 bytes")
       }
