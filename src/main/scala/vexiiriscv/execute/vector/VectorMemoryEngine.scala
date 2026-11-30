@@ -28,7 +28,7 @@ case class VectorEngineDescriptor(vlen : Int, xlen : Int, pcWidth : Int, physica
  */
 class VectorMemoryEngine(p : VectorRegFileParam, vlen : Int, xlen : Int, pcWidth : Int, physicalWidth : Int,
                          wordBytes : Int, tagCount : Int, sbWidth : Int, val lsu : VectorEnginePort, slotCount : Int = 4,
-                         scalarCompare : Boolean = false) extends Area {
+                         scalarCompare : Boolean = false, oneReadPort : Boolean = false) extends Area {
   require(isPow2(slotCount) && slotCount >= 2)
   require(isPow2(wordBytes) && wordBytes <= p.beatBytes, "the L1 word may not be wider than a VRF word")
   val vrfBytes = p.beatBytes
@@ -42,7 +42,9 @@ class VectorMemoryEngine(p : VectorRegFileParam, vlen : Int, xlen : Int, pcWidth
     val writes, reads = Vec.fill(tagCount)(Bits(32 bits))
   }
   val v0 = Bits(vlen bits)
-  val reads = Vec.fill(2)(VrfReadPort(p)) // words a and a + 1 of a store access
+  // Words a and a + 1 of a store access. With one port, an access that spans both reads them in turn.
+  val reads = Vec.fill(if (oneReadPort) 1 else 2)(VrfReadPort(p))
+  val readBlocked = Bool() // with one port: a reader of higher priority takes it this cycle
   val write = Flow(VrfWriteCmd(p))
   val writeFree = Bool() // no vector unit writes the VRF this cycle
   val lsuHeld = Bool() // the LSU holds the requests for a refill or a store-buffer drain
@@ -136,11 +138,47 @@ class VectorMemoryEngine(p : VectorRegFileParam, vlen : Int, xlen : Int, pcWidth
       val entry = Reg(VectorEngineEntry(p, wordBytes, physicalWidth, xlen, slotWidth))
     }
     val push = Bool()
-    val advance = active && started && (!stage.valid || push)
-    reads(0).cmd.valid := advance && d.store
-    reads(0).cmd.payload := wordAddress
-    reads(1).cmd.valid := advance && d.store
-    reads(1).cmd.payload := wordAddress + 1
+    val ready = active && started && (!stage.valid || push)
+    val advance = Bool()
+    val dualRead = !oneReadPort generate new Area {
+      advance := ready
+      reads(0).cmd.valid := advance && d.store
+      reads(0).cmd.payload := wordAddress
+      reads(1).cmd.valid := advance && d.store
+      reads(1).cmd.payload := wordAddress + 1
+    }
+    // Word a + 1 is read only when the access spans it. Word a then comes from an earlier cycle: it is word
+    // a + 1 of the previous access of the transfer, kept, or else read on its own. Each word keeps its last
+    // response, since the port serves other readers while the stage waits.
+    val singleRead = oneReadPort generate new Area {
+      val crossing = offset.resize(log2Up(vrfBytes) + 1) + wordBytes > vrfBytes
+      val lowRead = RegInit(False)
+      val carried = RegInit(False)
+      val carryWord = Reg(UInt(p.addressWidth bits))
+      val reuse = carried && carryWord === wordAddress
+      val split = d.store && crossing && !lowRead && !reuse
+      val granted = ready && d.store && !readBlocked
+      val high = crossing && !split
+      advance := ready && !split && (!d.store || !readBlocked)
+      reads(0).cmd.valid := granted
+      reads(0).cmd.payload := high ? (wordAddress + 1) | wordAddress
+      when(advance) { lowRead := False }
+      when(granted && split) { lowRead := True }
+      val lowFresh = RegNext(granted && !high) init(False)
+      val highFresh = RegNext(granted && high) init(False)
+      val lowLast = Reg(Bits(p.dlen bits))
+      val highLast = RegNextWhen(reads(0).rsp, highFresh)
+      val low = lowFresh ? reads(0).rsp | lowLast
+      val upper = highFresh ? reads(0).rsp | highLast
+      when(lowFresh) { lowLast := reads(0).rsp }
+      when(advance && d.store && crossing && reuse) { lowLast := upper } // word a + 1 of the previous access
+      // The VRF words of a transfer do not change while it runs; the carry ends with the transfer
+      when(advance && d.store && crossing) {
+        carried := True
+        carryWord := wordAddress + 1
+      }
+      when(canStart || advance && last) { carried := False }
+    }
     when(push) { stage.valid := False }
     when(advance) {
       stage.valid := True
@@ -167,7 +205,8 @@ class VectorMemoryEngine(p : VectorRegFileParam, vlen : Int, xlen : Int, pcWidth
       }
     }
     // Store data in memory lane order: lane q takes group byte g0 + q from word a or a + 1
-    val storeData = ((reads(1).rsp ## reads(0).rsp) >> (stage.entry.offset << 3)).resize(wordBytes * 8)
+    val pair = if (oneReadPort) singleRead.upper ## singleRead.low else reads(1).rsp ## reads(0).rsp
+    val storeData = (pair >> (stage.entry.offset << 3)).resize(wordBytes * 8)
   }
 
   // Accesses between formation and their result; tags name the entry and the retry epoch

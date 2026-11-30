@@ -98,7 +98,7 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
                    val memoryOverlap : Boolean = false, val scalarUnfenced : Boolean = false, val memoryCheck : Boolean = false,
                    val memoryDecoupled : Boolean = false, val scalarCompare : Boolean = false,
                    val beatGather : Boolean = false, val segmentBeats : Boolean = false, val scalarSources : Boolean = false,
-                   val loadWritePort : Boolean = false)
+                   val loadWritePort : Boolean = false, val sharedReadPort : Boolean = false)
   extends FiberPlugin with InitService {
   require(elen == 32 || elen == 64)
   require(!beatCompress || beatSlides, "beat compress requires beat slides")
@@ -112,11 +112,14 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
   require(!segmentBeats || withMemory && memoryOverlap && dlen == 128, "segmentBeats needs memory, memoryOverlap and DLEN 128")
   require(!scalarSources || memoryOverlap && scalarUnfenced && trapAtE0, "scalarSources needs memoryOverlap, scalarUnfenced and trapAtE0")
   require(!loadWritePort || memoryDecoupled, "loadWritePort needs memoryDecoupled")
+  require(!sharedReadPort || memoryOverlap && withMemory, "sharedReadPort needs memoryOverlap and memory")
+  // Ports 0 to 2 serve the units. Store data, indices and scalar sources have ports 3, 4 and 5, or share port 3.
+  def vrfReadPorts = if (sharedReadPort) 4 else if (scalarSources) 6 else if (memoryOverlap) 5 else 3
   override def initHold(): Bool = regFile.vrf.io.initHold
 
   // Initialization must be available before the trap controller finishes building.
   val regFile = during build new Area {
-    val vrf = new VectorRegFile(VectorRegFileParam(vlen = host[VectorCsrService].vlen, dlen = dlen, readPorts = if (scalarSources) 6 else if (memoryOverlap) 5 else 3,
+    val vrf = new VectorRegFile(VectorRegFileParam(vlen = host[VectorCsrService].vlen, dlen = dlen, readPorts = vrfReadPorts,
       loadWritePort = loadWritePort))
   }
 
@@ -427,12 +430,12 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
       element.io.reads(i).rsp := vrf.io.reads(i).rsp
     }
     assert(!(arithmetic.io.busy && element.io.busy), "both vector units busy")
-    // vcpop.m, vfirst.m and vmv.x.s beside the units, on port 5
+    // vcpop.m, vfirst.m and vmv.x.s beside the units, on port 5 or the shared port 3
     val scalarRead = scalarSources generate new VectorScalarRead(vrf.p, XLEN, elen)
     if (scalarSources) {
       scalarRead.io.v0 := vrf.io.v0
-      vrf.io.reads(5).cmd := scalarRead.io.read.cmd
-      scalarRead.io.read.rsp := vrf.io.reads(5).rsp
+      if (!sharedReadPort) vrf.io.reads(5).cmd := scalarRead.io.read.cmd
+      scalarRead.io.read.rsp := vrf.io.reads(if (sharedReadPort) 3 else 5).rsp
     }
     val indexRead = Flow(UInt(vrf.p.addressWidth bits))
     if (!withMemory) indexRead.setIdle()
@@ -458,13 +461,39 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
         vrf.io.reads(i).cmd := arithmetic.io.reads(i).cmd
         when(element.io.busy) { vrf.io.reads(i).cmd := element.io.reads(i).cmd }
       }
-      vrf.io.reads(storePort).cmd := storeRead
-      vrf.io.reads(indexPort).cmd := indexRead
+      if (!sharedReadPort) {
+        vrf.io.reads(storePort).cmd := storeRead
+        vrf.io.reads(indexPort).cmd := indexRead
+      }
     }
+    // One port for every reader beside the units. Scalar sources go first, since they hold E0, then the engine,
+    // then slow-path indices and store data. The slow path never runs beside the other two.
+    val side = sharedReadPort generate new Area {
+      val port = vrf.io.reads(3)
+      val scalar, engine = Flow(UInt(vrf.p.addressWidth bits))
+      if (scalarSources) scalar := scalarRead.io.read.cmd else scalar.setIdle()
+      if (!memoryDecoupled) engine.setIdle()
+      val engineGrant = engine.valid && !scalar.valid
+      val indexGrant = indexRead.valid && !scalar.valid && !engine.valid
+      val dataGrant = storeRead.valid && !scalar.valid && !engine.valid && !indexRead.valid
+      port.cmd.valid := scalar.valid || engine.valid || indexRead.valid || storeRead.valid
+      port.cmd.payload := scalar.valid ? scalar.payload | (engine.valid ? engine.payload | (indexRead.valid ? indexRead.payload | storeRead.payload))
+      // Slow-path readers keep their last response over freezes, while the port serves the next read
+      def held(grant : Bool) : Bits = {
+        val fresh = RegNext(grant) init(False)
+        val last = RegNextWhen(port.rsp, fresh)
+        fresh ? port.rsp | last
+      }
+      val indexRsp = held(indexGrant)
+      val dataRsp = held(dataGrant)
+      assert(!(storeRead.valid && !dataGrant), "vector store data read lost the shared VRF port")
+    }
+    def storeRsp = if (sharedReadPort) side.dataRsp else vrf.io.reads(storePort).rsp
+    def indexRsp = if (sharedReadPort) side.indexRsp else vrf.io.reads(indexPort).rsp
     // A load writes the VRF this cycle
     val loadWrite = memoryOverlap generate Bool()
     if (memoryOverlap && !withMemory) loadWrite := False
-    for (port <- vrf.io.reads.drop(if (scalarSources) 6 else if (memoryOverlap) 5 else 3)) {
+    for (port <- vrf.io.reads.drop(vrfReadPorts)) {
       port.cmd.valid := False
       port.cmd.payload.assignDontCare()
     }
@@ -868,7 +897,8 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
 
     // Committed unit-stride transfers, moved after their range check
     val engine = memoryDecoupled generate new VectorMemoryEngine(vrf.p, vlen, XLEN.get, Global.PC_WIDTH.get, Global.PHYSICAL_WIDTH.get,
-      lsu.vectorWordWidth / 8, 1 << e0.queue.q.tagWidth, lsu.vectorStoreBufferPtrWidth, enginePort, scalarCompare = scalarCompare)
+      lsu.vectorWordWidth / 8, 1 << e0.queue.q.tagWidth, lsu.vectorStoreBufferPtrWidth, enginePort, scalarCompare = scalarCompare,
+      oneReadPort = sharedReadPort)
 
     // One LSU micro-op per field of each active element; the descriptor travels with it from the dispatch insert node.
     val memory = withMemory generate new Area {
@@ -1202,6 +1232,21 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
         indexRead.payload := wordOf(Decode.UOP(Const.rs2Range).asUInt, groupOffset(index, sizeOf(Decode.UOP)))
         storeRead.valid := !elp.isFreezed()
         storeRead.payload := wordOf(fieldReg(Decode.UOP, field), offset)
+        // On the shared port, only real stores read data. An indexed micro-op reads its index first, in a cycle
+        // of its own that holds the pipeline, and carries it to the issue stage. The index read may happen while
+        // the issue stage is frozen, so the issue stage must not take it from the port.
+        val shared = sharedReadPort generate new Area {
+          val store = Decode.UOP(5)
+          val real = isValid && MEM && (if (memoryCheck) !apply(DESCRIPTOR).check.enable else True)
+          val indexTaken = RegInit(False)
+          val indexFirst = real && indexed(Decode.UOP) && !indexTaken
+          elp.freezeWhen(indexFirst)
+          indexRead.valid.allowOverride := indexFirst
+          storeRead.valid.allowOverride := !elp.isFreezed() && real && store
+          when(!elp.isFreezed() || !isValid) { indexTaken := False }
+          when(indexFirst && side.indexGrant) { indexTaken := True }
+          val INDEX_WORD = insert(side.indexRsp)
+        }
       }
 
       val issue = new layer.Execute(0) {
@@ -1209,10 +1254,10 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
         val size = dataSize(Decode.UOP)
         val offset = groupOffset(d.index, size)
         val illegal = e0.legality.illegal
-        val word = vrf.io.reads(storePort).rsp
+        val word = storeRsp
         port.cmd.valid := isValid && MEM
         val indexOffset = groupOffset(d.index, sizeOf(Decode.UOP))
-        val indexWord = vrf.io.reads(indexPort).rsp >> (indexOffset.resize(log2Up(vrf.p.beatBytes)) << 3)
+        val indexWord = (if (sharedReadPort) apply(read.shared.INDEX_WORD) else indexRsp) >> (indexOffset.resize(log2Up(vrf.p.beatBytes)) << 3)
         val indexElement = if (elen == 64 && XLEN.get == 64) sizeOf(Decode.UOP).mux(
           U(0) -> indexWord(7 downto 0).asUInt.resize(XLEN),
           U(1) -> indexWord(15 downto 0).asUInt.resize(XLEN),
@@ -1438,12 +1483,19 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
       engine.tags.reads := q.tags.reads
       engine.v0 := vrf.io.v0
       engine.lsuHeld := lsu.logic.onAddress0.engine.req.held
-      engine.reads(0).rsp := vrf.io.reads(storePort).rsp
-      engine.reads(1).rsp := vrf.io.reads(indexPort).rsp
-      // The slow path waits for an idle engine, so the engine owns both memory read ports while busy
-      when(engine.slots.busy) {
-        vrf.io.reads(storePort).cmd := engine.reads(0).cmd
-        vrf.io.reads(indexPort).cmd := engine.reads(1).cmd
+      if (sharedReadPort) {
+        side.engine := engine.reads(0).cmd
+        engine.reads(0).rsp := vrf.io.reads(3).rsp
+        engine.readBlocked := side.scalar.valid
+      } else {
+        engine.readBlocked := False
+        engine.reads(0).rsp := vrf.io.reads(storePort).rsp
+        engine.reads(1).rsp := vrf.io.reads(indexPort).rsp
+        // The slow path waits for an idle engine, so the engine owns both memory read ports while busy
+        when(engine.slots.busy) {
+          vrf.io.reads(storePort).cmd := engine.reads(0).cmd
+          vrf.io.reads(indexPort).cmd := engine.reads(1).cmd
+        }
       }
       val unitWrite = arithmetic.io.write.valid || element.io.write.valid
       engine.writeFree := (if (loadWritePort) True else !unitWrite) && !memory.complete.write.valid
