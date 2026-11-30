@@ -1061,7 +1061,7 @@ class ParamSimple() {
       assert(!vectorSharedReadPort || vectorMemoryOverlap, "--vector-shared-read-port needs --vector-memory-overlap")
       assert(!vectorMemoryDecoupled || lsuCpuDataWidth <= vectorDlen, "--vector-memory-decoupled needs an L1 word no wider than DLEN"); assert(!vectorMemoryScalarCompare || vectorMemoryDecoupled, "--vector-memory-scalar-compare needs --vector-memory-decoupled")
       assert(!vectorScalarSources || vectorMemoryOverlap && vectorScalarUnfenced && vectorTrapE0, "--vector-scalar-sources needs --vector-memory-overlap, --vector-scalar-unfenced and --vector-trap-e0")
-      assert(!vectorSegmentBeats || vectorBeatMemory && vectorDlen == 128 && lsuCpuDataWidth == 128, "--vector-segment-beats needs beat memory with a 128-bit L1 word and DLEN 128")
+      assert(!vectorSegmentBeats || vectorBeatMemory && vectorMemoryOverlap && lsuCpuDataWidth == vectorDlen, "--vector-segment-beats needs beat memory, --vector-memory-overlap and an L1 word as wide as DLEN")
       assert(!vectorMemoryOverlap || vectorQueue > 0 && vectorOverlap, "--vector-memory-overlap needs the vector queue and --vector-overlap")
       assert(!(vectorOverlap || vectorNoFence) || vectorQueue > 0, "--vector-overlap and --vector-nofence need the vector queue")
       assert(!vectorScalarUnfenced || vectorQueue > 0 && vectorNoFence, "--vector-scalar-unfenced needs the vector queue and --vector-nofence")

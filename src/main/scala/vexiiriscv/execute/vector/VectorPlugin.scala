@@ -109,7 +109,7 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
   require(!scalarUnfenced || queueDepth > 0 && noFence, "scalarUnfenced needs the queue and noFence")
   require(!memoryDecoupled || memoryCheck && memoryOverlap && withMemory, "memoryDecoupled needs memoryCheck and memoryOverlap")
   require(!scalarCompare || memoryDecoupled, "scalarCompare needs memoryDecoupled")
-  require(!segmentBeats || withMemory && memoryOverlap && dlen == 128, "segmentBeats needs memory, memoryOverlap and DLEN 128")
+  require(!segmentBeats || withMemory && memoryOverlap, "segmentBeats needs memory and memoryOverlap")
   require(!scalarSources || memoryOverlap && scalarUnfenced && trapAtE0, "scalarSources needs memoryOverlap, scalarUnfenced and trapAtE0")
   require(!loadWritePort || memoryDecoupled, "loadWritePort needs memoryDecoupled")
   require(!sharedReadPort || memoryOverlap && withMemory, "sharedReadPort needs memoryOverlap and memory")
@@ -553,7 +553,7 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
     val beats = withMemory && lsu.vectorBeat
     val DESCRIPTOR = Payload(VectorMemoryDescriptor(vcs.vstartWidth, split, beats, dlen / 8, memoryCheck, segmentBeats))
     val lsuBytes = (if (withMemory) lsu.vectorWordWidth else LSLEN.get) / 8 // a beat moves one L1 word
-    require(!segmentBeats || beats && lsuBytes == 16, "segmentBeats needs beats of 16-byte L1 words")
+    require(!segmentBeats || beats && lsuBytes == dlen / 8 && lsuBytes >= 8, "segmentBeats needs beats of L1 words as wide as DLEN, at least 8 bytes")
     // Unit-stride forms without segments; whole-register and mask transfers count their nf as registers
     def unitStride(uop : Bits) : Bool = uop(27 downto 26) === 0 && (whole(uop) || maskMemory(uop) ||
       (uop(Const.rs2Range) === 0 || faultOnlyFirst(uop)) && uop(31 downto 29) === 0)
@@ -1063,22 +1063,29 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
         walker.io.table := table
       }
 
-      // Unmasked unit-stride segment loads from vstart 0: one micro-op per aligned 16-byte word of the footprint
-      // [rs1, rs1 + vl * nf * EEW), at most 17 words, into a buffer; then a micro-op without access closes the
-      // instruction once every field word is written. A failing word sends the instruction element-wise.
+      // Unmasked unit-stride segment loads from vstart 0: one micro-op per aligned L1 word of the footprint
+      // [rs1, rs1 + vl * nf * EEW), at most VLEN / 8 * 8 bytes and so VLEN / W + 1 words of W bytes, into a buffer;
+      // then a micro-op without access closes the instruction once every field word is written. A failing word
+      // sends the instruction element-wise. An L1 word is one VRF word of W = DLEN / 8 bytes.
       val segment = segmentBeats generate new Area {
+        val wBytes = lsuBytes
+        val wLog2 = log2Up(wBytes)
+        val slots = vlen / wBytes + 1
+        val tw = log2Up(vlen) + 2 // footprint bytes plus offset and a field group
+        val sw = log2Up(slots * wBytes) // buffer byte select
+        require(slots < 32, s"segmentBeats buffers at most 31 words, VLEN $vlen needs $slots")
         val uop = seq.uop
         val nf = uop(31 downto 29).asUInt
         val eligible = uop(27 downto 26) === 0 && uop(Const.rs2Range) === 0 && nf =/= 0 && !uop(5) && uop(25) &&
-          vcs.vstart === 0 && vcs.vl =/= 0 && !beat.elementwise && !beat.armed && footprint.ok // legal groups span at most 17 words
+          vcs.vstart === 0 && vcs.vl =/= 0 && !beat.elementwise && !beat.armed && footprint.ok // legal groups span at most `slots` words
         when(eligible) { strideRead.address := uop(Const.rs1Range).asUInt.resized }
         val candidate = RegNextWhen(eligible, walker.io.start) init(False)
         when(candidate && !beat.ready) { seq.ready := !dataFirst }
         val on = RegInit(False)
         val fields = Reg(UInt(4 bits)) // nf + 1
         val size = Reg(UInt(2 bits))
-        val offset = Reg(UInt(4 bits))
-        val total = Reg(UInt(10 bits)) // footprint bytes
+        val offset = Reg(UInt(wLog2 bits))
+        val total = Reg(UInt(tw bits)) // footprint bytes
         val words = Reg(UInt(5 bits))
         val groups = Reg(UInt(5 bits)) // VRF words per field
         val vl = Reg(UInt(vlWidth bits))
@@ -1088,16 +1095,16 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
         val uopId = Reg(Decode.UOP_ID())
         when(walker.io.start) { word := 0 }
         when(sampled) {
-          val o = strideRead.data(3 downto 0).asUInt
+          val o = strideRead.data(wLog2 - 1 downto 0).asUInt
           val eew = sizeOf(uop)
-          val bytes = (((vcs.vl.resize(10) * (nf.resize(4) + 1)).resize(10)) << eew).resize(10)
+          val bytes = (((vcs.vl.resize(tw) * (nf.resize(4) + 1)).resize(tw)) << eew).resize(tw)
           on := candidate
           fields := nf.resize(4) + 1
           size := eew
           offset := o
           total := bytes
-          words := (((o.resize(10) + bytes - 1) >> 4) + 1).resized
-          groups := ((vcs.vl.resize(10) + ((U(16, 10 bits) >> eew) - 1)) >> (U(4, 3 bits) - eew.resize(3))).resized
+          words := (((o.resize(tw) + bytes - 1) >> wLog2) + 1).resized
+          groups := ((vcs.vl.resize(tw) + ((U(wBytes, tw bits) >> eew) - 1)) >> (U(wLog2, 3 bits) - eew.resize(3))).resized
           vl := vcs.vl
           vd := uop(Const.rdRange).asUInt
           val log2 = dataLog2Of(uop)
@@ -1105,27 +1112,27 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
         }
         val data = on && word < words
         when(on && seq.fire) { word := word + 1 }
-        val buffer = Vec.fill(17)(Reg(Bits(128 bits)))
+        val buffer = Vec.fill(slots)(Reg(Bits(wBytes * 8 bits)))
         val filled = Reg(UInt(5 bits)) // words received, in order
         when(walker.io.start) { filled := 0 }
 
         // Field writer: VRF word `group` of field `field` takes byte j from stream byte
-        // offset + 16 * nf * group + nf * EEW * (j / EEW) + field * EEW + j mod EEW
+        // offset + W * nf * group + nf * EEW * (j / EEW) + field * EEW + j mod EEW
         val writer = new Area {
           val field = Reg(UInt(3 bits))
           val group = Reg(UInt(5 bits))
-          val base = Reg(UInt(10 bits)) // offset + 16 * nf * group
-          val sel = Vec.fill(16)(Reg(UInt(9 bits)))
-          val groupBytes = (fields << 4).resize(10)
-          def lane(j : Int) : UInt = ((((U(j, 5 bits) >> size).resize(10) * fields).resize(10) << size).resize(10) |
-            (U(j, 10 bits) & ((U(1, 10 bits) << size).resize(10) - 1))).resized
-          val end = ((base + groupBytes) < (offset.resize(10) + total)) ? (base + groupBytes) | (offset.resize(10) + total)
-          val ready = (filled.resize(10) << 4) >= end
+          val base = Reg(UInt(tw bits)) // offset + W * nf * group
+          val sel = Vec.fill(wBytes)(Reg(UInt(sw bits)))
+          val groupBytes = (fields << wLog2).resize(tw)
+          def lane(j : Int) : UInt = ((((U(j, 5 bits) >> size).resize(tw) * fields).resize(tw) << size).resize(tw) |
+            (U(j, tw bits) & ((U(1, tw bits) << size).resize(tw) - 1))).resized
+          val end = ((base + groupBytes) < (offset.resize(tw) + total)) ? (base + groupBytes) | (offset.resize(tw) + total)
+          val ready = (filled.resize(tw) << wLog2) >= end
           val pending = on && group < groups
           val dValid = RegInit(False)
           val dAddress = Reg(UInt(vrf.p.addressWidth bits))
-          val dData = Reg(Bits(128 bits))
-          val dMask = Reg(Bits(16 bits))
+          val dData = Reg(Bits(wBytes * 8 bits))
+          val dMask = Reg(Bits(wBytes bits))
           val free = Bool()
           val drain = dValid && free
           val fire = pending && ready && (!dValid || drain)
@@ -1133,29 +1140,29 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
           when(drain) { dValid := False }
           when(fire) {
             dValid := True
-            dData := Cat((0 until 16).map(j => bytes(sel(j))))
-            val first = (group.resize(10) << (U(4, 3 bits) - size.resize(3))).resize(10)
-            dMask := Cat((0 until 16).map(j => (first + (U(j, 10 bits) >> size)) < vl.resize(10)))
+            dData := Cat((0 until wBytes).map(j => bytes(sel(j))))
+            val first = (group.resize(tw) << (U(wLog2, 3 bits) - size.resize(3))).resize(tw)
+            dMask := Cat((0 until wBytes).map(j => (first + (U(j, tw bits) >> size)) < vl.resize(tw)))
             val reg = (vd.resize(6) + (field.resize(6) << stride)).resize(5)
             dAddress := ((reg.resize(vrf.p.addressWidth) << vrf.p.beatWidth) + group.resize(vrf.p.addressWidth)).resized
             when(field === fields - 1) {
               field := 0
               group := group + 1
               base := base + groupBytes
-              for (j <- 0 until 16) sel(j) := (base + groupBytes + lane(j)).resized
+              for (j <- 0 until wBytes) sel(j) := (base + groupBytes + lane(j)).resized
             } otherwise {
               field := field + 1
-              for (j <- 0 until 16) sel(j) := sel(j) + (U(1, 9 bits) << size).resized
+              for (j <- 0 until wBytes) sel(j) := sel(j) + (U(1, sw bits) << size).resized
             }
           }
           when(sampled) {
             field := 0
             group := 0
-            base := strideRead.data(3 downto 0).asUInt.resized
+            base := strideRead.data(wLog2 - 1 downto 0).asUInt.resized
           }
           // Lanes need fields and size: start them a cycle after the sample, before the first word can arrive
           val init = RegNext(sampled) init(False)
-          when(init) { for (j <- 0 until 16) sel(j) := (offset.resize(10) + lane(j)).resized }
+          when(init) { for (j <- 0 until wBytes) sel(j) := (offset.resize(tw) + lane(j)).resized }
           when(walker.io.start) { dValid := False }
           val busy = pending || dValid
         }
@@ -1187,15 +1194,15 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
         descriptor.segment.enable := sg.on
         descriptor.segment.word := sg.word
         when(sg.on) {
-          val lo = (sg.word === 0) ? sg.offset | U(0, 4 bits)
-          val hi = (sg.word === sg.words - 1) ? (sg.offset.resize(10) + sg.total - 1).resize(4) | U(15, 4 bits)
+          val lo = (sg.word === 0) ? sg.offset | U(0, sg.wLog2 bits)
+          val hi = (sg.word === sg.words - 1) ? (sg.offset.resize(sg.tw) + sg.total - 1).resize(sg.wLog2) | U(sg.wBytes - 1, sg.wLog2 bits)
           descriptor.index := 0
           descriptor.field := 0
           descriptor.access := sg.data
           descriptor.last := !sg.data
           seq.last := !sg.data
           descriptor.beats.enable := sg.data
-          descriptor.beats.mask := Cat((0 until 16).map(k => U(k, 4 bits) >= lo && U(k, 4 bits) <= hi))
+          descriptor.beats.mask := Cat((0 until sg.wBytes).map(k => U(k, sg.wLog2 bits) >= lo && U(k, sg.wLog2 bits) <= hi))
           descriptor.beats.rotate := 0
         }
       }
@@ -1289,7 +1296,7 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
           }
         }
         if (segmentBeats) when(d.segment.enable && d.beats.enable) {
-          port.cmd.address := ((up(elp(IntRegFile, RS1)).asUInt & ~U(15, XLEN bits)) + (d.segment.word.resize(XLEN) << 4)).resized
+          port.cmd.address := ((up(elp(IntRegFile, RS1)).asUInt & ~U(lsuBytes - 1, XLEN bits)) + (d.segment.word.resize(XLEN) << log2Up(lsuBytes))).resized
         }
         port.cmd.access := d.access && !illegal // an illegal micro-op only carries its trap
         if (memoryCheck) {
@@ -1367,7 +1374,8 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
           when(rsp.valid && rsp.last && d.segment.enable && !rsp.trap.valid) { sg.on := False }
           val closing = isValid && MEM && d.segment.enable && !d.access
           elp.freezeWhen(closing && legal && sg.writer.busy)
-          sg.writer.free := !(arithmetic.io.write.valid || element.io.write.valid)
+          // The load write port has no other user while a segment runs: the engine is idle and the words write nothing
+          sg.writer.free := (if (loadWritePort) True else !(arithmetic.io.write.valid || element.io.write.valid))
           when(sg.writer.drain) {
             write.valid := True
             write.address := sg.writer.dAddress
