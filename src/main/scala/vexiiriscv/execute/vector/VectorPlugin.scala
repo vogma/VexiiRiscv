@@ -1098,7 +1098,8 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
           val o = strideRead.data(wLog2 - 1 downto 0).asUInt
           val eew = sizeOf(uop)
           val bytes = (((vcs.vl.resize(tw) * (nf.resize(4) + 1)).resize(tw)) << eew).resize(tw)
-          on := candidate
+          // A base misaligned to EEW goes element-wise, where the first element raises the misaligned trap
+          on := candidate && (o & ((U(1, wLog2 + 1 bits) << eew) - 1).resize(wLog2)) === 0
           fields := nf.resize(4) + 1
           size := eew
           offset := o
