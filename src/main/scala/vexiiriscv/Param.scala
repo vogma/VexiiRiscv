@@ -204,6 +204,7 @@ class ParamSimple() {
   var vectorMemoryDecoupled = false; var vectorMemoryScalarCompare = false
   var vectorBeatGather = false; var vectorSegmentBeats = false; var vectorScalarSources = false
   var vectorLoadWritePort = false; var vectorSharedReadPort = false
+  var vectorAsicOpt = false
   var debugHangProbe = false
   var vectorPrefetchTrain = false
   var vectorMemoryWidth = 0 // L1 word for vector beats in bits; 0 keeps the scalar LSU width
@@ -973,6 +974,8 @@ class ParamSimple() {
       .text("Give load data a second VRF write port beside the vector units; needs --vector-memory-decoupled.")
     opt[Unit]("vector-shared-read-port").action { (v, c) => vectorSharedReadPort = true }
       .text("Serve store data, indices and scalar sources from one VRF read port beside the units' three; needs --vector-memory-overlap.")
+    opt[Unit]("vector-asic-opt").action { (v, c) => vectorAsicOpt = true }
+      .text("ASIC options: clock-gate the vector storage and datapath registers by write, hold multiplier operands while no multiply runs, and drop logic an ASIC pays for: queue tags sized to the queue, compact entries, aligned v0 selects, unreachable multiplier cases, the stride read port.")
     opt[Unit]("vector-memory-scalar-compare").action { (v, c) => vectorMemoryScalarCompare = true }
       .text("Let scalar loads and stores run while the memory engine is busy unless they touch a line of a pending transfer; needs --vector-memory-decoupled.")
     opt[Unit]("vector-beat-gather").action { (v, c) => vectorBeatGather = true }
@@ -1077,6 +1080,7 @@ class ParamSimple() {
       assert(zvlActive.isEmpty, "zvl*b needs a vector extension")
       assert(vectorMemoryWidth == 0, "--vector-memory-width needs a vector extension")
       assert(!vectorPrefetchTrain, "--vector-prefetch-train needs a vector extension")
+      assert(!vectorAsicOpt, "--vector-asic-opt needs a vector extension")
       assert(!vectorScalarUnfenced, "--vector-scalar-unfenced needs a vector extension")
       assert(!vectorMemoryCheck, "--vector-memory-check needs a vector extension")
       assert(!vectorMemoryDecoupled, "--vector-memory-decoupled needs a vector extension")
@@ -1544,7 +1548,7 @@ class ParamSimple() {
         beatSlides = vectorBeatSlides, beatCompress = vectorBeatCompress, overlapIssue = vectorOverlap, noFence = vectorNoFence, trapAtE0 = vectorTrapE0, beatMul = vectorBeatMul, chaining = vectorChaining,
         classOverlap = vectorClassOverlap, memoryOverlap = vectorMemoryOverlap, scalarUnfenced = vectorScalarUnfenced, memoryCheck = vectorMemoryCheck, memoryDecoupled = vectorMemoryDecoupled, scalarCompare = vectorMemoryScalarCompare,
         beatGather = vectorBeatGather, segmentBeats = vectorSegmentBeats, scalarSources = vectorScalarSources,
-        loadWritePort = vectorLoadWritePort, sharedReadPort = vectorSharedReadPort)
+        loadWritePort = vectorLoadWritePort, sharedReadPort = vectorSharedReadPort, asicOpt = vectorAsicOpt)
     }
 
     plugins += new WhiteboxerPlugin(

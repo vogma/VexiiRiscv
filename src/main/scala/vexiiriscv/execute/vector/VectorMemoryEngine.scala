@@ -51,7 +51,9 @@ class VectorMemoryEngine(p : VectorRegFileParam, vlen : Int, xlen : Int, pcWidth
 
   // Descriptor slots, allocated and freed in commit order
   val slots = new Area {
-    val desc = Vec.fill(slotCount)(Reg(descriptor()))
+    // With clock gating, a descriptor is clocked only when written: commit, store-buffer count-down or a completed tag
+    val descWrite = p.clockGating generate Vec.fill(slotCount)(Bool())
+    val desc = Vec.tabulate(slotCount)(k => VectorClockGate(p.clockGating, descWrite(k))(Reg(descriptor())))
     val live = Vec.fill(slotCount)(RegInit(False))
     val formed = Vec.fill(slotCount)(Reg(Bool())) // every access is in the replay buffer; register reads are done
     val accepted = Vec.fill(slotCount)(Reg(Bool())) // every access completed
@@ -79,6 +81,8 @@ class VectorMemoryEngine(p : VectorRegFileParam, vlen : Int, xlen : Int, pcWidth
     slots.readsLeft(k) := commit.reads
   }
   when(commit.valid) { slots.pushPtr := slots.pushPtr + 1 }
+  if (p.clockGating) for (k <- 0 until slotCount) slots.descWrite(k) := commit.valid && slots.pushPtr === k ||
+    slots.live(k) && lsu.storeBuffer.free && slots.desc(k).storeBuffer =/= 0 || (slots.desc(k).snapshot & tags.completed).orR
   assert(!(commit.valid && slots.full), "vector memory transfer committed into a full engine")
 
   // Forms the accesses of one descriptor at a time, in commit order
@@ -212,13 +216,17 @@ class VectorMemoryEngine(p : VectorRegFileParam, vlen : Int, xlen : Int, pcWidth
   // Accesses between formation and their result; tags name the entry and the retry epoch
   val replay = new Area {
     val depth = 4
-    val entries = Vec.fill(depth)(Reg(VectorEngineEntry(p, wordBytes, physicalWidth, xlen, slotWidth)))
-    val data = Vec.fill(depth)(Reg(Bits(wordBytes * 8 bits)))
+    // With clock gating, an entry and its data are clocked only when formed
+    val formWrite = p.clockGating generate Vec.fill(depth)(Bool())
+    val formDomain = VectorClockGate.domains(p.clockGating, depth)(formWrite(_))
+    val entries = Vec.tabulate(depth)(k => VectorClockGate.in(formDomain, k)(Reg(VectorEngineEntry(p, wordBytes, physicalWidth, xlen, slotWidth))))
+    val data = Vec.tabulate(depth)(k => VectorClockGate.in(formDomain, k)(Reg(Bits(wordBytes * 8 bits))))
     val head, issue, tail = Reg(UInt(log2Up(depth) + 1 bits)) init(0)
     val epoch = RegInit(False)
     def at(ptr : UInt) = ptr.resize(log2Up(depth))
     val full = (tail - head) === depth
     former.push := former.stage.valid && !full
+    if (p.clockGating) for (k <- 0 until depth) formWrite(k) := former.push && at(tail) === k
     when(former.push) {
       entries(at(tail)) := former.stage.entry
       data(at(tail)) := former.storeData
@@ -244,7 +252,9 @@ class VectorMemoryEngine(p : VectorRegFileParam, vlen : Int, xlen : Int, pcWidth
   // Load words in VRF order. A word that the next access still writes waits in the accumulator.
   val loads = new Area {
     val depth = 4
-    val buffer = Vec.fill(depth)(Reg(VectorEngineWrite(p, slotWidth)))
+    // With clock gating, a buffer entry is clocked only when a response may fill it
+    val bufferWrite = p.clockGating generate Vec.fill(depth)(Bool())
+    val buffer = Vec.tabulate(depth)(i => VectorClockGate(p.clockGating, bufferWrite(i))(Reg(VectorEngineWrite(p, slotWidth))))
     val valid = Vec.fill(depth)(RegInit(False))
     val wrPtr, rdPtr = Reg(UInt(log2Up(depth) bits)) init(0)
     val count = Reg(UInt(log2Up(depth) + 1 bits)) init(0)
@@ -311,6 +321,8 @@ class VectorMemoryEngine(p : VectorRegFileParam, vlen : Int, xlen : Int, pcWidth
       valid(rdPtr) := False
       rdPtr := rdPtr + 1
     }
+    if (p.clockGating) for (i <- 0 until depth) bufferWrite(i) := lsu.rsp.valid && lsu.accept &&
+      (first.valid && wrPtr === i || second.valid && (first.valid ? (wrPtr + 1) | wrPtr) === i)
     def holds(slot : UInt) : Bool = (0 until depth).map(i => valid(i) && buffer(i).slot === slot).orR || acc.valid && acc.slot === slot
     assert(!(lsu.rsp.valid && lsu.accept && !e.store && acc.valid && (acc.word =/= e.word || acc.slot =/= e.slot)),
       "vector engine load accumulator out of step")

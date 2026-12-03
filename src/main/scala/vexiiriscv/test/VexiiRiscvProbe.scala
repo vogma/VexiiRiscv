@@ -78,6 +78,7 @@ class VexiiRiscvProbe(cpu : VexiiRiscv, kb : Option[konata.Backend], var withRvl
   var vectorDeferFault = ""
   // A vector arithmetic queue in the RTL: its accepted instructions report their effects by tag after the commit
   val vectorQueue = cpu.host.get[VectorPlugin].exists(_.queueDepth > 0)
+  lazy val vectorTagCount = cpu.host[VectorPlugin].logic.e0.queue.q.tagCount
   // Unfenced vector uops may set VS Dirty while older uops are in flight: report it with the owning uop's commit
   val vectorVsAtCommit = cpu.host.get[VectorPlugin].exists(_.noFence)
   // Vector memory may run behind older accepted instructions: only their committed, completed prefix is reported first
@@ -836,7 +837,7 @@ class VexiiRiscvProbe(cpu : VexiiRiscv, kb : Option[konata.Backend], var withRvl
         val slot = v.queueAcceptTag.toInt
         queueEvent(() => {
           val tag = hart.vectorTag(uop)
-          require((hart.vectorQueueAccepts & 7) == slot, "vector queue tag differs from the accept order")
+          require(hart.vectorQueueAccepts % vectorTagCount == slot, "vector queue tag differs from the accept order")
           hart.vectorQueueAccepts += 1
           hart.vectorRtlTags(slot) = Some(tag)
         })

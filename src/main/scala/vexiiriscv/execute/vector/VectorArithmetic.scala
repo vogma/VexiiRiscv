@@ -144,7 +144,7 @@ object VectorArithmeticFlags {
 class VectorArithmetic(val p: VectorRegFileParam, val xlen: Int, val elen: Int = 32, val slides: Boolean = false,
                         val beatCompress: Boolean = false, val overlap: Boolean = false, val tagWidth: Int = 3,
                         val beatMul: Boolean = false, val chaining: Boolean = false,
-                        val classOverlap: Boolean = false, val readsDrained: Boolean = false) extends Component {
+                        val classOverlap: Boolean = false, val readsDrained: Boolean = false, val compact: Boolean = false) extends Component {
   require((p.dlen == 64 || p.dlen == 128) && p.readPorts >= 3)
   require(!classOverlap || beatMul && overlap)
   require(!readsDrained || overlap)
@@ -277,9 +277,12 @@ class VectorArithmetic(val p: VectorRegFileParam, val xlen: Int, val elen: Int =
     val enables, selects = Bits(wordBytes bits) // selects: v0 bit of the element holding each byte
     // Narrowing writes half step mod 2 of destination word step / 2
     val dstWord = narrow ? (step >> 1) | step
+    // compact: the word's elements own one aligned chunk of wordBytes >> dstSew v0 bits, one bit per element
+    val chunks = compact generate (0 to 3).map(s => io.v0.subdivideIn((wordBytes >> s) bits)(dstWord.resize(log2Up(p.vlen / (wordBytes >> s)))))
+    def aligned(j: Int): Bool = Vec((0 to 3).map(s => chunks(s)(j >> s)))(dstSew)
     for (j <- 0 until wordBytes) {
       val element = (((dstWord.resize(log2Up(p.vlen) + byteBits) << byteBits) + j) >> dstSew).resize(command.vl.getWidth)
-      selects(j) := io.v0(element.resize(log2Up(p.vlen)))
+      selects(j) := (if (compact) aligned(j) else io.v0(element.resize(log2Up(p.vlen))))
       enables(j) := whole || element >= command.vstart.resize(element.getWidth) && element < command.vl &&
         (command.unmasked || command.maskData || selects(j)) &&
         (!scalarWrite || element === 0) && (!narrow || step(0) === Bool(j >= wordBytes / 2))
@@ -625,7 +628,7 @@ class VectorArithmetic(val p: VectorRegFileParam, val xlen: Int, val elen: Int =
   }
 
   val multiplier = beatMul generate new Area {
-    val core = new VectorBeatMultiplier(p.dlen, elen)
+    val core = new VectorBeatMultiplier(p.dlen, elen, p.clockGating, compact)
     core.io.valid := RegNext(accepted(running) && command.multiply) init(False)
     core.io.pass := RegNext(mulPass)
     core.io.sew := x1.command.sew

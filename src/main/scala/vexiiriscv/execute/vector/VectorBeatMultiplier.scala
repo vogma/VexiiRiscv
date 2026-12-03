@@ -5,7 +5,8 @@ import spinal.lib._
 
 // A shared bank of signed 17 x 17 cells. Inputs are destination-word operands;
 // widening selects one half of the narrow source word before the bank.
-class VectorBeatMultiplier(val dlen: Int, val elen: Int = 64) extends Component {
+// compact drops the cases decode never issues: widening to more than elen bits and widening negation.
+class VectorBeatMultiplier(val dlen: Int, val elen: Int = 64, clockGating: Boolean = false, compact: Boolean = false) extends Component {
   require(dlen == 64 || dlen == 128)
   val io = new Bundle {
     val valid, pass, wide, half = in Bool()
@@ -19,10 +20,16 @@ class VectorBeatMultiplier(val dlen: Int, val elen: Int = 64) extends Component 
     val outputValid = out Bool()
   }
   val madd = io.op === VectorElementOp.MADD
+  // With clockGating, each stage is clocked only while it holds a multiply and idle cell operands are zero
+  val stage1 = VectorClockGate.domains(clockGating, 1)(_ => io.valid)
+  val stage2 = VectorClockGate.domains(clockGating, 1)(_ => RegNext(io.valid) init(False))
+  def next1[T <: Data](v: T): T = VectorClockGate.in(stage1, 0)(RegNext(v))
+  def next2[T <: Data](v: T): T = VectorClockGate.in(stage2, 0)(RegNext(v))
+  def isolate(v: Bits): Bits = if (clockGating) io.valid ? v | B(0, dlen bits) else v
   def source(v: Bits): Bits = io.wide ? (io.half ? v(dlen - 1 downto dlen / 2).resize(dlen) |
     v(dlen / 2 - 1 downto 0).resize(dlen)) | v
-  val a = source(madd ? io.c | io.a)
-  val b = source(io.b)
+  val a = isolate(source(madd ? io.c | io.a))
+  val b = isolate(source(io.b))
   def limb(v: Bits, at: Int, width: Int, signed: Bool): SInt =
     ((signed && v(at + width - 1)) ## v(at, width bits)).asSInt.resize(17)
 
@@ -55,10 +62,10 @@ class VectorBeatMultiplier(val dlen: Int, val elen: Int = 64) extends Component 
     }
     val product = x * y
     product.addAttribute("use_dsp", "yes")
-    RegNext(product)
+    next1(product)
   }
-  val sew1 = RegNext(io.sew)
-  val pass1 = RegNext(io.pass)
+  val sew1 = next1(io.sew)
+  val pass1 = next1(io.pass)
   def join(xs: Seq[Bits]): Bits = xs.reverse.reduce(_ ## _)
   def full32(base: Int): Bits = {
     val terms = for (i <- 0 until 2; j <- 0 until 2) yield
@@ -79,14 +86,14 @@ class VectorBeatMultiplier(val dlen: Int, val elen: Int = 64) extends Component 
       reconstructed(128 * i, 128 bits) := (pass1 ? (cross ## B(0, 32 bits)) | low).resize(128)
     }
   }
-  val product = RegNext(reconstructed)
-  val sew = RegNext(sew1)
-  val wide = RegNext(RegNext(io.wide))
-  val pass = RegNext(pass1)
-  val op = RegNext(RegNext(io.op))
-  val negate = RegNext(RegNext(io.negate))
-  val vxrm = RegNext(RegNext(io.vxrm))
-  val addend = RegNext(RegNext(madd ? io.a | io.c))
+  val product = next2(reconstructed)
+  val sew = next2(sew1)
+  val wide = next2(next1(io.wide))
+  val pass = next2(pass1)
+  val op = next2(next1(io.op))
+  val negate = next2(next1(io.negate))
+  val vxrm = next2(next1(io.vxrm))
+  val addend = next2(next1(madd ? io.a | io.c))
   val valid = RegNext(RegNext(io.valid) init(False)) init(False)
   val split = if (elen == 64) sew === 3 else False
   io.outputValid := valid && (!split || pass)
@@ -105,7 +112,7 @@ class VectorBeatMultiplier(val dlen: Int, val elen: Int = 64) extends Component 
         sum.addAttribute("use_dsp", "no")
         sum.asBits
       } else prod(dst - 1 downto 0)
-      val term = negate ? (~low.asUInt + 1) | low.asUInt
+      val term = if (compact && widening) low.asUInt else negate ? (~low.asUInt + 1) | low.asUInt
       val base = accumulate ? addend(e * dst, dst bits).asUInt | U(0, dst bits)
       val sum = base + term
       sum.addAttribute("use_dsp", "no")
@@ -129,8 +136,10 @@ class VectorBeatMultiplier(val dlen: Int, val elen: Int = 64) extends Component 
   }
   val results = for (w <- Seq(8, 16, 32)) yield {
     val single = finish(w, false)
-    val widened = finish(w, true)
-    ((wide ? widened._1 | single._1), (wide ? widened._2 | single._2))
+    if (compact && 2 * w > elen) single else {
+      val widened = finish(w, true)
+      ((wide ? widened._1 | single._1), (wide ? widened._2 | single._2))
+    }
   }
   val last = if (elen == 64) finish(64, false) else results.last
   io.result := sew.mux(U(0) -> results(0)._1, U(1) -> results(1)._1, U(2) -> results(2)._1, default -> last._1)

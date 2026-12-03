@@ -3,12 +3,13 @@ package vexiiriscv.execute.vector
 import spinal.core._
 import spinal.lib._
 
-// Byte-enabled vector storage with synchronous read-first ports and a separate v0 mask shadow.
+// Byte-enabled vector storage with synchronous read-first ports; a v0 mask shadow unless clock-gated.
 case class VectorRegFileParam(vlen: Int = 128,
                              dlen: Int = 64,
                              readPorts: Int = 3,
                              ramStyle: String = "distributed",
-                             loadWritePort: Boolean = false) {
+                             loadWritePort: Boolean = false,
+                             clockGating: Boolean = false) {
   assert(isPow2(vlen) && isPow2(dlen), "VLEN and DLEN must be powers of two")
   assert(dlen >= 32 && dlen <= vlen, "need 32 <= DLEN <= VLEN")
   assert(readPorts >= 1)
@@ -84,7 +85,7 @@ class VectorRegFile(val p: VectorRegFileParam) extends Component {
   val writePorts = Seq(writePort) ++ (if (loadWritePort) Seq(loadPort.port) else Nil)
 
   // Two write ports: a flop array, written by both ports and read like the single-port memory
-  val flops = loadWritePort generate new Area {
+  val flops = (loadWritePort && !clockGating) generate new Area {
     val words = Vec.fill(wordCount)(Reg(Bits(dlen bits)))
     for (port <- writePorts; w <- 0 until wordCount; byte <- 0 until beatBytes) {
       when(port.valid && port.address === w && port.mask(byte)) {
@@ -96,7 +97,26 @@ class VectorRegFile(val p: VectorRegFileParam) extends Component {
     }
   }
 
-  val storage = !loadWritePort generate new Area {
+  // Clock gating: a flop array with one gate per word byte, clocked only when written, so no hold mux and no v0 shadow
+  val gated = clockGating generate new Area {
+    val words = for (w <- 0 until wordCount) yield new Area {
+      val hits = writePorts.map(port => port.valid && port.address === w)
+      // The hazard checks keep the ports on different words; the last port that hits supplies the data
+      val data = writePorts.zip(hits).tail.foldLeft(writePorts.head.data) { case (d, (port, hit)) => Mux(hit, port.data, d) }
+      val bytes = for (byte <- 0 until beatBytes) yield {
+        val enable = writePorts.zip(hits).map { case (port, hit) => hit && port.mask(byte) }.orR
+        VectorClockGate.domain(enable)(RegNext(data(byte * 8, 8 bits)))
+      }
+      val value = Cat(bytes) // byte 0 in the LSBs
+    }
+    val table = Vec(words.map(_.value))
+    for (port <- io.reads) {
+      port.rsp := RegNextWhen(table(port.cmd.payload), port.cmd.valid && !io.initHold)
+    }
+    io.v0 := Cat(words.take(beatsPerReg).map(_.value))
+  }
+
+  val storage = (!loadWritePort && !clockGating) generate new Area {
     val ram = Mem.fill(wordCount)(Bits(dlen bits))
     ram.addAttribute("ram_style", ramStyle)
     ram.write(
@@ -116,7 +136,7 @@ class VectorRegFile(val p: VectorRegFileParam) extends Component {
   }
 
   // Shadow copy of v0 (words 0 until beatsPerReg), kept in flops.
-  val v0Shadow = new Area {
+  val v0Shadow = !clockGating generate new Area {
     val value = Reg(Bits(vlen bits))
     for (port <- writePorts) {
       val hitsV0 = port.valid && (port.address >> beatWidth) === 0

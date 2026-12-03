@@ -70,7 +70,8 @@ class TestBenchDut(plugins : scala.collection.Seq[scala.collection.Seq[Hostable]
   val cores = plugins.map(VexiiRiscv(_))
 
   val signal = Fiber patch {
-    cores.foreach(_.getAllIo.foreach(_.simPublic()))
+    // The simulation drives the core inputs; clock-gate enables can make them vital, so allow them undriven
+    cores.foreach(_.getAllIo.foreach { io => io.simPublic(); if (io.isInput) io.addTag(allowFloating) })
   }
 
   val vectorSystem = Fiber patch {
