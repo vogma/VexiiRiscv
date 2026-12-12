@@ -99,7 +99,7 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
                    val memoryDecoupled : Boolean = false, val scalarCompare : Boolean = false,
                    val beatGather : Boolean = false, val segmentBeats : Boolean = false, val scalarSources : Boolean = false,
                    val loadWritePort : Boolean = false, val sharedReadPort : Boolean = false,
-                   val asicOpt : Boolean = false)
+                   val asicOpt : Boolean = false, val vrfGated : Boolean = false)
   extends FiberPlugin with InitService {
   require(elen == 32 || elen == 64)
   require(!beatCompress || beatSlides, "beat compress requires beat slides")
@@ -121,7 +121,7 @@ class VectorPlugin(val layer : LaneLayer, val dlen : Int = 64, var withMemory : 
   // Initialization must be available before the trap controller finishes building.
   val regFile = during build new Area {
     val vrf = new VectorRegFile(VectorRegFileParam(vlen = host[VectorCsrService].vlen, dlen = dlen, readPorts = vrfReadPorts,
-      loadWritePort = loadWritePort, clockGating = asicOpt))
+      loadWritePort = loadWritePort, clockGating = asicOpt || vrfGated))
   }
 
   val SEL = Payload(Bool())

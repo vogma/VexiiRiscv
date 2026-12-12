@@ -205,6 +205,7 @@ class ParamSimple() {
   var vectorBeatGather = false; var vectorSegmentBeats = false; var vectorScalarSources = false
   var vectorLoadWritePort = false; var vectorSharedReadPort = false
   var vectorAsicOpt = false
+  var vectorVrfGated = false
   var debugHangProbe = false
   var vectorPrefetchTrain = false
   var vectorMemoryWidth = 0 // L1 word for vector beats in bits; 0 keeps the scalar LSU width
@@ -648,6 +649,7 @@ class ParamSimple() {
     if (extension.withZve32x && vectorMemoryCheck) r += "vmc"
     if (extension.withZve32x && vectorMemoryDecoupled) r += "vmd"; if (extension.withZve32x && vectorLoadWritePort) r += "vlwp"; if (extension.withZve32x && vectorMemoryScalarCompare) r += "vmsc"
     if (extension.withZve32x && vectorBeatGather) r += "vbg"; if (extension.withZve32x && vectorSegmentBeats) r += "vsb"; if (extension.withZve32x && vectorScalarSources) r += "vss"
+    if (extension.withZve32x && vectorVrfGated && !vectorAsicOpt) r += "vrg"
     if (extension.withZve32x && vectorSharedReadPort) r += "vsrp"
     if (extension.withZve32x && vectorMemoryOverlap) r += "vmo"
     if (extension.withZve32x && vectorMemoryWidth != 0) r += s"vmw$vectorMemoryWidth"
@@ -974,6 +976,8 @@ class ParamSimple() {
       .text("Give load data a second VRF write port beside the vector units; needs --vector-memory-decoupled.")
     opt[Unit]("vector-shared-read-port").action { (v, c) => vectorSharedReadPort = true }
       .text("Serve store data, indices and scalar sources from one VRF read port beside the units' three; needs --vector-memory-overlap.")
+    opt[Unit]("vector-vrf-gated").action { (v, c) => vectorVrfGated = true }
+      .text("Clock-gate the VRF per word byte and read v0 directly. Included in --vector-asic-opt.")
     opt[Unit]("vector-asic-opt").action { (v, c) => vectorAsicOpt = true }
       .text("ASIC options: clock-gate the vector storage and datapath registers by write, hold multiplier operands while no multiply runs, and drop logic an ASIC pays for: queue tags sized to the queue, compact entries, aligned v0 selects, unreachable multiplier cases, the stride read port.")
     opt[Unit]("vector-memory-scalar-compare").action { (v, c) => vectorMemoryScalarCompare = true }
@@ -1080,6 +1084,7 @@ class ParamSimple() {
       assert(zvlActive.isEmpty, "zvl*b needs a vector extension")
       assert(vectorMemoryWidth == 0, "--vector-memory-width needs a vector extension")
       assert(!vectorPrefetchTrain, "--vector-prefetch-train needs a vector extension")
+      assert(!vectorVrfGated, "--vector-vrf-gated needs a vector extension")
       assert(!vectorAsicOpt, "--vector-asic-opt needs a vector extension")
       assert(!vectorScalarUnfenced, "--vector-scalar-unfenced needs a vector extension")
       assert(!vectorMemoryCheck, "--vector-memory-check needs a vector extension")
@@ -1548,7 +1553,7 @@ class ParamSimple() {
         beatSlides = vectorBeatSlides, beatCompress = vectorBeatCompress, overlapIssue = vectorOverlap, noFence = vectorNoFence, trapAtE0 = vectorTrapE0, beatMul = vectorBeatMul, chaining = vectorChaining,
         classOverlap = vectorClassOverlap, memoryOverlap = vectorMemoryOverlap, scalarUnfenced = vectorScalarUnfenced, memoryCheck = vectorMemoryCheck, memoryDecoupled = vectorMemoryDecoupled, scalarCompare = vectorMemoryScalarCompare,
         beatGather = vectorBeatGather, segmentBeats = vectorSegmentBeats, scalarSources = vectorScalarSources,
-        loadWritePort = vectorLoadWritePort, sharedReadPort = vectorSharedReadPort, asicOpt = vectorAsicOpt)
+        loadWritePort = vectorLoadWritePort, sharedReadPort = vectorSharedReadPort, asicOpt = vectorAsicOpt, vrfGated = vectorVrfGated)
     }
 
     plugins += new WhiteboxerPlugin(

@@ -37,6 +37,7 @@ abstract class PeripheralEmulator(mei : scala.collection.Seq[Bool], sei : scala.
   val CMB_ADDRESS = 0x100
   val CMB_DATA = 0x108
   val RANDOM = 0xA8
+  val POWER_MARKER = 0xC0 // segment marker, see TestBench --power-saif
 
   val cmp = Array.fill(mti.size)(BigInt("FFFFFFFFFFFFFFFF", 16))
   val cmb = new {
@@ -61,6 +62,7 @@ abstract class PeripheralEmulator(mei : scala.collection.Seq[Bool], sei : scala.
   def getClintTime() : BigInt
 
   val putcListeners = ArrayBuffer[Char => Unit]()
+  val powerMarkerListeners = ArrayBuffer[Long => Unit]()
   def putc(c : Char) : Unit = {putcListeners.foreach(_(c))}
 
 
@@ -136,6 +138,7 @@ abstract class PeripheralEmulator(mei : scala.collection.Seq[Bool], sei : scala.
           return true
         }
         case CMB_ADDRESS => cmb.address = v & 0xFFFFFFFFl
+        case POWER_MARKER => powerMarkerListeners.foreach(_(v & 0xFFFFFFFFl)) // no listener: no-op
         case CMB_DATA => {
           val dut = data
           val ref = cmb.mem.readBytes(cmb.address, data.size)
