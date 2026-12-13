@@ -42,6 +42,7 @@ class VectorRegFileTest extends AnyFunSuite {
       dut.io.write.address #= 0
       dut.io.write.data #= 0
       dut.io.write.mask #= 0
+      if (p.loadWritePort) dut.io.loadWrite.valid #= false
       for (port <- dut.io.reads) {
         port.cmd.valid #= false
         port.cmd.payload #= 0
@@ -66,6 +67,12 @@ class VectorRegFileTest extends AnyFunSuite {
         dut.io.write.address #= p.wordCount - 1
         dut.io.write.data #= (BigInt(1) << p.dlen) - 1
         dut.io.write.mask #= fullMask
+        if (p.loadWritePort) {
+          dut.io.loadWrite.valid #= true
+          dut.io.loadWrite.address #= p.wordCount - 2
+          dut.io.loadWrite.data #= (BigInt(1) << p.dlen) - 1
+          dut.io.loadWrite.mask #= fullMask
+        }
         for (port <- dut.io.reads) {
           port.cmd.valid #= true
           port.cmd.payload #= p.wordCount - 1
@@ -77,11 +84,13 @@ class VectorRegFileTest extends AnyFunSuite {
           assert(dut.io.writeEvent.address.toInt == a)
           assert(dut.io.writeEvent.data.toBigInt == 0)
           assert(dut.io.writeEvent.mask.toInt == fullMask)
+          if (p.loadWritePort) assert(!dut.io.loadWriteEvent.valid.toBoolean, "load write during clear")
           tick()
         }
         assert(!dut.io.initHold.toBoolean, s"initHold lasted more than ${p.wordCount} cycles")
         assert(dut.io.v0.toBigInt == 0, "v0 shadow was not cleared")
         dut.io.write.valid #= false
+        if (p.loadWritePort) dut.io.loadWrite.valid #= false
         dut.io.reads.foreach(_.cmd.valid #= false)
         model.bytes.foreach(java.util.Arrays.fill(_, 0))
         lastRsp.indices.foreach(i => lastRsp(i) = BigInt(-1))
@@ -92,7 +101,21 @@ class VectorRegFileTest extends AnyFunSuite {
 
       // One cycle: drive inputs, clock, then check against the model state
       // from before this cycle's write (read-first).
-      def cycle(write: Option[(Int, BigInt, Int)], reads: Seq[Option[Int]]): Unit = {
+      // A load write, if any, targets a different word than the unit write.
+      def cycle(write: Option[(Int, BigInt, Int)], reads: Seq[Option[Int]], load: Option[(Int, BigInt, Int)] = None): Unit = {
+        assert(load.isEmpty || p.loadWritePort && !write.exists(_._1 == load.get._1))
+        if (p.loadWritePort) load match {
+          case Some((a, d, m)) =>
+            dut.io.loadWrite.valid #= true
+            dut.io.loadWrite.address #= a
+            dut.io.loadWrite.data #= d
+            dut.io.loadWrite.mask #= m
+          case None =>
+            dut.io.loadWrite.valid #= false
+            dut.io.loadWrite.address #= rand.nextInt(p.wordCount)
+            dut.io.loadWrite.data #= BigInt(p.dlen, rand)
+            dut.io.loadWrite.mask #= rand.nextInt(fullMask + 1)
+        }
         write match {
           case Some((a, d, m)) =>
             dut.io.write.valid #= true
@@ -113,7 +136,7 @@ class VectorRegFileTest extends AnyFunSuite {
           case (Some(a), i) => lastRsp(i) = model.word(a); lastRsp(i)
           case (None, i) => lastRsp(i)
         }
-        write.foreach { case (a, d, m) =>
+        (write ++ load).foreach { case (a, d, m) =>
           model.write(a, d, m)
           writes += 1
           if (m != fullMask) partialWrites += 1
@@ -127,6 +150,14 @@ class VectorRegFileTest extends AnyFunSuite {
           assert(dut.io.writeEvent.address.toInt == a)
           assert(dut.io.writeEvent.data.toBigInt == d)
           assert(dut.io.writeEvent.mask.toInt == m)
+        }
+        if (p.loadWritePort) {
+          assert(dut.io.loadWriteEvent.valid.toBoolean == load.isDefined)
+          load.foreach { case (a, d, m) =>
+            assert(dut.io.loadWriteEvent.address.toInt == a)
+            assert(dut.io.loadWriteEvent.data.toBigInt == d)
+            assert(dut.io.loadWriteEvent.mask.toInt == m)
+          }
         }
         tick()
 
@@ -181,7 +212,11 @@ class VectorRegFileTest extends AnyFunSuite {
           Some((a, randomData, m))
         } else None
         val reads = Seq.fill(p.readPorts)(if (rand.nextInt(10) < 8) Some(rand.nextInt(p.wordCount)) else None)
-        cycle(w, reads)
+        val load = if (p.loadWritePort && rand.nextInt(2) == 0) {
+          val a = Iterator.continually(rand.nextInt(p.wordCount)).find(a => !w.exists(_._1 == a)).get
+          Some((a, randomData, if (rand.nextBoolean()) fullMask else rand.nextInt(fullMask + 1)))
+        } else None
+        cycle(w, reads, load)
       }
 
       // 5. Read back every word.
@@ -192,9 +227,15 @@ class VectorRegFileTest extends AnyFunSuite {
       for (a <- 0 until p.wordCount) cycle(None, Seq.fill(p.readPorts)(Some(a)))
       for (_ <- 0 until 4) cycle(None, noReads)
 
-      println(s"[VectorRegFileTest] VLEN=${p.vlen} DLEN=${p.dlen} readPorts=${p.readPorts}: " +
+      println(s"[VectorRegFileTest] VLEN=${p.vlen} DLEN=${p.dlen} readPorts=${p.readPorts} readMux=${p.readMux}: " +
         s"$writes writes ($partialWrites partial, $v0Writes to v0), $checks checks passed")
     }
+  }
+
+  // The ASIC configuration: clock-gated flops, four reads, unit and load writes, each read mux
+  for ((mux, seed) <- VectorRegFileParam.readMuxes.zipWithIndex) test(s"gated VLEN=128 DLEN=64 4R2W readMux=$mux") {
+    run(VectorRegFileParam(vlen = 128, dlen = 64, readPorts = 4, loadWritePort = true, clockGating = true, readMux = mux),
+      cycles = 5000, seed = 10 + seed)
   }
 
   test("VLEN=128 DLEN=64 3R1W (chosen)") {

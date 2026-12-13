@@ -9,11 +9,16 @@ case class VectorRegFileParam(vlen: Int = 128,
                              readPorts: Int = 3,
                              ramStyle: String = "distributed",
                              loadWritePort: Boolean = false,
-                             clockGating: Boolean = false) {
+                             clockGating: Boolean = false,
+                             readMux: String = "flat",
+                             readSliceBits: Int = 8) {
   assert(isPow2(vlen) && isPow2(dlen), "VLEN and DLEN must be powers of two")
   assert(dlen >= 32 && dlen <= vlen, "need 32 <= DLEN <= VLEN")
   assert(readPorts >= 1)
   assert(List("distributed", "block", "registers").contains(ramStyle))
+  assert(VectorRegFileParam.readMuxes.contains(readMux), s"VRF read mux must be one of ${VectorRegFileParam.readMuxes.mkString(", ")}")
+  assert(readMux == "flat" || clockGating, "a structured VRF read mux needs the clock-gated flop array")
+  assert(isPow2(readSliceBits) && readSliceBits <= dlen)
 
   val regCount = 32
   val beatsPerReg = vlen / dlen
@@ -21,8 +26,20 @@ case class VectorRegFileParam(vlen: Int = 128,
   val wordCount = regCount * beatsPerReg
   val addressWidth = log2Up(wordCount)
   val beatBytes = dlen / 8
+  // Address bits decoded into the low one-hot term of a structured read mux; the rest form the high term
+  val readLowBits = readMux match {
+    case "flat" => 0
+    case "local" | "tree16x4" => addressWidth - 2
+    case "tree8x8" => (addressWidth + 1) / 2
+  }
 
   def wordOf(vreg: Int, beat: Int): Int = vreg * beatsPerReg + beat
+}
+
+object VectorRegFileParam {
+  // flat: one shared word decoder; local: predecoded terms, word selects formed in each slice;
+  // tree16x4 and tree8x8: two-level muxes driven by the predecoded terms
+  val readMuxes = List("flat", "local", "tree16x4", "tree8x8")
 }
 
 case class VrfReadPort(p: VectorRegFileParam) extends Bundle with IMasterSlave {
@@ -110,8 +127,23 @@ class VectorRegFile(val p: VectorRegFileParam) extends Component {
       val value = Cat(bytes) // byte 0 in the LSBs
     }
     val table = Vec(words.map(_.value))
-    for (port <- io.reads) {
+    if (readMux == "flat") for (port <- io.reads) {
       port.rsp := RegNextWhen(table(port.cmd.payload), port.cmd.valid && !io.initHold)
+    }
+    // Each read sends predecoded address terms to slices of readSliceBits bits; the slices stay separate modules
+    val structured = readMux != "flat" generate new Area {
+      val ports = for (port <- io.reads) yield new Area {
+        val decode = new VectorRegFileReadDecode(addressWidth, readLowBits)
+        decode.io.address := port.cmd.payload
+        val slices = for (s <- 0 until dlen / readSliceBits) yield {
+          val slice = new VectorRegFileReadSlice(readMux, wordCount, readSliceBits, 1 << readLowBits)
+          slice.io.words := Vec(words.map(_.value(s * readSliceBits, readSliceBits bits)))
+          slice.io.low := decode.io.low
+          slice.io.high := decode.io.high
+          slice.io.data
+        }
+        port.rsp := RegNextWhen(Cat(slices), port.cmd.valid && !io.initHold)
+      }
     }
     io.v0 := Cat(words.take(beatsPerReg).map(_.value))
   }
@@ -152,11 +184,49 @@ class VectorRegFile(val p: VectorRegFileParam) extends Component {
   }
 }
 
+// One-hot terms of the low address bits and of the remaining high bits.
+class VectorRegFileReadDecode(addressWidth: Int, lowBits: Int) extends Component {
+  val io = new Bundle {
+    val address = in UInt (addressWidth bits)
+    val low = out Bits (1 << lowBits bits)
+    val high = out Bits (1 << (addressWidth - lowBits) bits)
+  }
+  io.low := UIntToOh(io.address(0, lowBits bits))
+  io.high := UIntToOh(io.address(lowBits, addressWidth - lowBits bits))
+  definition.addTag(new AttributeFlag("keep_hierarchy"))
+}
+
+// Read mux for a slice of every word; word w = high * lowCount + low. Kept as a module so synthesis
+// cannot share its word selects with the other slices.
+class VectorRegFileReadSlice(style: String, wordCount: Int, width: Int, lowCount: Int) extends Component {
+  val highCount = wordCount / lowCount
+  val io = new Bundle {
+    val words = in Vec (Bits(width bits), wordCount)
+    val low = in Bits (lowCount bits)
+    val high = in Bits (highCount bits)
+    val data = out Bits (width bits)
+  }
+  def gate(data: Bits, enable: Bool): Bits = data & B(width bits, default -> enable)
+  def word(h: Int, l: Int): Bits = io.words(h * lowCount + l)
+
+  style match {
+    case "local" =>
+      val select = Bits(wordCount bits)
+      for (h <- 0 until highCount; l <- 0 until lowCount) select(h * lowCount + l) := io.low(l) && io.high(h)
+      io.data := (0 until wordCount).map(w => gate(io.words(w), select(w))).reduceBalancedTree(_ | _)
+    case "tree16x4" | "tree8x8" =>
+      val groups = for (h <- 0 until highCount) yield (0 until lowCount).map(l => gate(word(h, l), io.low(l))).reduceBalancedTree(_ | _)
+      io.data := groups.zipWithIndex.map { case (g, h) => gate(g, io.high(h)) }.reduceBalancedTree(_ | _)
+  }
+  definition.addTag(new AttributeFlag("keep_hierarchy"))
+}
+
 // Register inputs and read responses to measure register-to-register paths through the storage.
-class VectorRegFileOoc(p: VectorRegFileParam) extends Component {
+class VectorRegFileOoc(p: VectorRegFileParam, registerV0: Boolean = false) extends Component {
   val io = new Bundle {
     val reads = Vec.fill(p.readPorts)(slave(VrfReadPort(p)))
     val write = slave(Flow(VrfWriteCmd(p)))
+    val loadWrite = p.loadWritePort generate slave(Flow(VrfWriteCmd(p)))
     val v0 = out Bits (p.vlen bits)
     val initHold = out Bool()
   }
@@ -164,26 +234,32 @@ class VectorRegFileOoc(p: VectorRegFileParam) extends Component {
 
   val vrf = new VectorRegFile(p)
   vrf.io.write << io.write.stage()
+  if (p.loadWritePort) vrf.io.loadWrite << io.loadWrite.stage()
   for ((outer, inner) <- io.reads.zip(vrf.io.reads)) {
     inner.cmd << outer.cmd.stage()
     outer.rsp := RegNext(inner.rsp)
   }
-  io.v0 := vrf.io.v0
+  io.v0 := (if (registerV0) RegNext(vrf.io.v0) else vrf.io.v0)
   io.initHold := vrf.io.initHold
 }
 
-// Arguments: outDir vlen dlen name:readPorts:ramStyle [name:readPorts:ramStyle ...].
+// Arguments: outDir vlen dlen name:readPorts:ramStyle[:option ...] ...
+// Options: load (second write port), gated (clock-gated flops), regv0, mux=<read mux>, slice=<bits>.
 object VectorRegFileGen extends App {
-  assert(args.length >= 4, "usage: outDir vlen dlen name:readPorts:ramStyle ...")
+  assert(args.length >= 4, "usage: outDir vlen dlen name:readPorts:ramStyle[:option ...] ...")
   val outDir = args(0)
   val vlen = args(1).toInt
   val dlen = args(2).toInt
   for (variant <- args.drop(3)) {
-    val Array(name, readPorts, ramStyle) = variant.split(":")
-    val p = VectorRegFileParam(vlen, dlen, readPorts.toInt, ramStyle)
+    val name :: readPorts :: ramStyle :: options = variant.split(":").toList
+    val values = options.filter(_.contains("=")).map(_.split("=", 2)).map(a => a(0) -> a(1)).toMap
+    val flags = options.filterNot(_.contains("=")).toSet
+    assert((flags -- Set("load", "gated", "regv0")).isEmpty && (values.keySet -- Set("mux", "slice")).isEmpty, s"unknown option in $variant")
+    val p = VectorRegFileParam(vlen, dlen, readPorts.toInt, ramStyle, loadWritePort = flags("load"), clockGating = flags("gated"),
+      readMux = values.getOrElse("mux", "flat"), readSliceBits = values.getOrElse("slice", "8").toInt)
     SpinalConfig(
       mode = Verilog,
       targetDirectory = s"$outDir/$name/rtl"
-    ).generate(new VectorRegFileOoc(p))
+    ).generate(new VectorRegFileOoc(p, registerV0 = flags("regv0")))
   }
 }
